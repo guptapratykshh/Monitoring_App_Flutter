@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'dart:async';
 import 'package:provider/provider.dart';
 import 'package:screenshot/screenshot.dart';
 import 'package:embed_flutter/embed_flutter.dart';
@@ -71,7 +72,7 @@ class _ScreenMonitorState extends State<ScreenMonitor> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       Provider.of<ScreenCaptureService>(context, listen: false)
-          .captureOnLanding(widget.screenName);
+          .captureOnLanding(context, widget.screenName);
     });
   }
 
@@ -255,10 +256,14 @@ class _FormScreenState extends State<FormScreen> {
   final TextEditingController _emailController = TextEditingController();
   final TextEditingController _passwordController = TextEditingController();
   bool _trackingEnabled = true;
+  Timer? _semanticCaptureDebounce;
 
   @override
   void initState() {
     super.initState();
+    _usernameController.addListener(_scheduleSemanticCapture);
+    _emailController.addListener(_scheduleSemanticCapture);
+    _passwordController.addListener(_scheduleSemanticCapture);
     if (_demoAutoFill) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
@@ -266,16 +271,36 @@ class _FormScreenState extends State<FormScreen> {
         _emailController.text = 'demo@example.com';
         _passwordController.text = 'demo-password';
         setState(() => _trackingEnabled = false);
+        _scheduleSemanticCapture();
       });
     }
   }
 
   @override
   void dispose() {
+    _semanticCaptureDebounce?.cancel();
+    _usernameController.removeListener(_scheduleSemanticCapture);
+    _emailController.removeListener(_scheduleSemanticCapture);
+    _passwordController.removeListener(_scheduleSemanticCapture);
     _usernameController.dispose();
     _emailController.dispose();
     _passwordController.dispose();
     super.dispose();
+  }
+
+  void _scheduleSemanticCapture() {
+    _semanticCaptureDebounce?.cancel();
+    _semanticCaptureDebounce = Timer(
+      const Duration(milliseconds: 250),
+      () {
+        if (!mounted) return;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          Provider.of<ScreenCaptureService>(context, listen: false)
+              .captureOnLanding(context, 'FORM_SCREEN');
+        });
+      },
+    );
   }
 
   @override
@@ -309,8 +334,10 @@ class _FormScreenState extends State<FormScreen> {
               const SizedBox(height: 20),
               CheckboxListTile(
                 value: _trackingEnabled,
-                onChanged: (v) =>
-                    setState(() => _trackingEnabled = v ?? false),
+                onChanged: (v) {
+                  setState(() => _trackingEnabled = v ?? false);
+                  _scheduleSemanticCapture();
+                },
                 title: const Text('Demo tracking toggle'),
                 subtitle:
                     const Text('Use this screen to verify checkbox logging'),
@@ -401,10 +428,16 @@ class _PaymentCheckoutScreenState extends State<PaymentCheckoutScreen> {
   final TextEditingController _expiryController = TextEditingController();
   final TextEditingController _cvvController = TextEditingController();
   final TextEditingController _couponController = TextEditingController();
+  Timer? _semanticCaptureDebounce;
 
   @override
   void initState() {
     super.initState();
+    _cardholderController.addListener(_scheduleSemanticCapture);
+    _cardNumberController.addListener(_scheduleSemanticCapture);
+    _expiryController.addListener(_scheduleSemanticCapture);
+    _cvvController.addListener(_scheduleSemanticCapture);
+    _couponController.addListener(_scheduleSemanticCapture);
     if (_demoAutoFill) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
@@ -413,18 +446,40 @@ class _PaymentCheckoutScreenState extends State<PaymentCheckoutScreen> {
         _expiryController.text = '12/29';
         _cvvController.text = '123';
         _couponController.text = 'REVRAG50';
+        _scheduleSemanticCapture();
       });
     }
   }
 
   @override
   void dispose() {
+    _semanticCaptureDebounce?.cancel();
+    _cardholderController.removeListener(_scheduleSemanticCapture);
+    _cardNumberController.removeListener(_scheduleSemanticCapture);
+    _expiryController.removeListener(_scheduleSemanticCapture);
+    _cvvController.removeListener(_scheduleSemanticCapture);
+    _couponController.removeListener(_scheduleSemanticCapture);
     _cardholderController.dispose();
     _cardNumberController.dispose();
     _expiryController.dispose();
     _cvvController.dispose();
     _couponController.dispose();
     super.dispose();
+  }
+
+  void _scheduleSemanticCapture() {
+    _semanticCaptureDebounce?.cancel();
+    _semanticCaptureDebounce = Timer(
+      const Duration(milliseconds: 250),
+      () {
+        if (!mounted) return;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          Provider.of<ScreenCaptureService>(context, listen: false)
+              .captureOnLanding(context, 'PAYMENT_SCREEN');
+        });
+      },
+    );
   }
 
   @override
@@ -509,7 +564,9 @@ class _PaymentCheckoutScreenState extends State<PaymentCheckoutScreen> {
                   ),
                   const SizedBox(width: 10),
                   OutlinedButton(
-                    onPressed: () {},
+                    onPressed: () {
+                      _scheduleSemanticCapture();
+                    },
                     child: const Text('APPLY'),
                   ),
                 ],
@@ -551,7 +608,9 @@ class _PaymentCheckoutScreenState extends State<PaymentCheckoutScreen> {
                 width: double.infinity,
                 height: 50,
                 child: FilledButton(
-                  onPressed: () {},
+                  onPressed: () {
+                    _scheduleSemanticCapture();
+                  },
                   child: const Text('PAY SECURELY NOW'),
                 ),
               ),

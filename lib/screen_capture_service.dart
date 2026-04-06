@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -9,11 +10,13 @@ import 'package:screenshot/screenshot.dart';
 
 /// Captures the widget tree as a JSON file and takes a PNG screenshot,
 /// both saved to the device's external app storage:
-///   <external>/ss/<SCREEN>.png
-///   <external>/screenstructure/<SCREEN>.json
+///   `<external>/ss/<SCREEN>.png`
+///   `<external>/screenstructure/<SCREEN>.json`
 /// Triggered exactly once per screen landing.
 class ScreenCaptureService extends ChangeNotifier {
   final ScreenshotController screenshotController = ScreenshotController();
+  Timer? _screenshotDebounceTimer;
+  int _captureGeneration = 0;
 
   // Last capture metadata (shown in the debug overlay)
   String? lastScreen;
@@ -22,148 +25,81 @@ class ScreenCaptureService extends ChangeNotifier {
   DateTime? lastCapturedAt;
   int captureCount = 0;
 
-  /// Called from ScreenMonitor.initState — runs once per screen landing.
-  Future<void> captureOnLanding(String screenName) async {
+  @override
+  void dispose() {
+    _screenshotDebounceTimer?.cancel();
+    super.dispose();
+  }
+
+  /// Called from ScreenMonitor after the first frame of the active screen.
+  /// The [screenRoot] must be the active route subtree, not the app root.
+  Future<void> captureOnLanding(
+    BuildContext context,
+    String screenName,
+  ) async {
     try {
-      final root = WidgetsBinding.instance.rootElement;
-      if (root == null) return;
+      final screenRoot = _findActiveScreenRoot(context);
+      if (screenRoot == null) return;
 
       final now = DateTime.now();
-      final treeMap = _buildTree(root);
+      final snapshot = buildSemanticScreenSnapshot(
+        screenRoot,
+        screenName: screenName,
+      );
+      debugPrint(
+        '[CAPTURE] root=${screenRoot.widget.runtimeType} '
+        'title=${snapshot['semantic']?['title']} '
+        'buttons=${(snapshot['semantic']?['buttons'] as List?)?.length ?? 0} '
+        'checkboxes=${(snapshot['semantic']?['checkboxes'] as List?)?.length ?? 0} '
+        'fields=${(snapshot['semantic']?['fields'] as List?)?.length ?? 0}',
+      );
 
-      final jsonPath = await _saveJson(screenName, treeMap, now);
-      final pngPath  = await _saveScreenshot(screenName);
+      final jsonPath = await _saveJson(screenName, snapshot, now);
 
       lastScreen     = screenName;
       lastJsonPath   = jsonPath;
-      lastPngPath    = pngPath;
       lastCapturedAt = now;
       captureCount  += 1;
       notifyListeners();
 
-      debugPrint('[CAPTURE] $screenName → json: $jsonPath  png: $pngPath');
+      _scheduleScreenshot(screenName, now);
+
+      debugPrint('[CAPTURE] $screenName → json: $jsonPath');
     } catch (e) {
       debugPrint('[CAPTURE] error for $screenName: $e');
     }
   }
 
-  // ── Tree builder ────────────────────────────────────────────────────────────
-
-  /// Flutter framework widgets that add no semantic value to the app tree.
-  /// Internal widgets are flattened — their children are hoisted to the parent.
-  static bool _isFrameworkInternal(String type) {
-    // All private Flutter widgets (start with _)
-    if (type.startsWith('_')) return true;
-    // Generic type wrappers
-    if (type.startsWith('NotificationListener<')) return true;
-    if (type.startsWith('ValueListenableBuilder<')) return true;
-    if (type.startsWith('ChangeNotifierProvider<')) return true;
-    if (type.startsWith('Consumer<')) return true;
-    if (type.startsWith('StreamBuilder<')) return true;
-    if (type.startsWith('AnnotatedRegion<')) return true;
-
-    const skip = {
-      // Animation wrappers
-      'AnimatedBuilder', 'AnimatedDefaultTextStyle', 'AnimatedPhysicalModel',
-      'AnimatedTheme', 'AnimatedOpacity', 'AnimatedScale', 'AnimatedSize',
-      'AnimatedSwitcher', 'AnimatedCrossFade',
-      // Page transitions
-      'FadeTransition', 'SlideTransition', 'ScaleTransition', 'RotationTransition',
-      'FractionalTranslation', 'DualTransitionBuilder',
-      // Focus management
-      'Focus', 'FocusScope', 'FocusTraversalGroup',
-      // Semantics
-      'Semantics', 'ExcludeSemantics', 'BlockSemantics', 'MergeSemantics',
-      'IndexedSemantics',
-      // Gestures (framework level)
-      'RawGestureDetector', 'GestureDetector', 'Listener',
-      // Restoration
-      'RestorationScope', 'UnmanagedRestorationScope', 'RootRestorationScope',
-      // Media / theme
-      'MediaQuery', 'Theme', 'CupertinoTheme',
-      'InheritedCupertinoTheme', 'IconTheme', 'DefaultTextStyle',
-      'DefaultSelectionStyle',
-      // Scroll internals
-      'ScrollConfiguration', 'PrimaryScrollController', 'Scrollable',
-      'StretchingOverscrollIndicator', 'StretchEffect', 'ImageFiltered',
-      // Overlay / theater
-      'Overlay', 'TickerMode', 'OverlayPortal',
-      // Layout internals
-      'RepaintBoundary', 'KeyedSubtree', 'IgnorePointer', 'AbsorbPointer',
-      'AnnotatedRegion', 'ColoredBox', 'ClipRect', 'ConstrainedBox',
-      // Actions / shortcuts
-      'Actions', 'Shortcuts', 'DefaultTextEditingShortcuts', 'ShortcutRegistrar',
-      'TapRegionSurface',
-      // App scaffolding
-      'WidgetsApp', 'MaterialApp', 'MonitoringDemoApp', 'HeroControllerScope', 'Title',
-      'Directionality', 'Localizations', 'SharedAppData',
-      'ScrollNotificationObserver', 'ScaffoldMessenger', 'Offstage',
-      // Route/navigator wrappers
-      'Navigator', 'ModalBarrier',
-      'AutomaticKeepAlive', 'KeepAlive', 'PageStorage',
-      // View / rendering roots
-      'View', 'RawView',
-      // Internal monitoring wrapper (transparent pass-through)
-      'ScreenMonitor',
-      // Material internals
-      'Material', 'PhysicalModel', 'PhysicalShape', 'InkWell',
-      'CustomPaint', 'CustomMultiChildLayout', 'CustomSingleChildLayout',
-      'FlexibleSpaceBarSettings', 'NavigationToolbar', 'LayoutId',
-      // Text rendering internals (Text widget already captures the value)
-      'RichText',
-      // Provider
-      'EmbedWidget', 'Screenshot',
-      // Viewport internals
-      'SliverPadding', 'SliverList',
-      // Misc
-      'Builder', 'ListenableBuilder', 'MouseRegion',
-      'SafeArea', 'Tooltip', 'RawTooltip',
-    };
-
-    return skip.contains(type);
+  /// Find the active screen subtree beneath the `ScreenMonitor` element.
+  /// This avoids capturing the whole navigator stack and stale overlay routes.
+  Element? _findActiveScreenRoot(BuildContext context) {
+    Element? root;
+    context.visitChildElements((child) {
+      root ??= _descendToSemanticRoot(child);
+    });
+    return root;
   }
 
-  /// Recursively collect meaningful nodes.
-  /// Internal widgets are transparent — their children are returned in-place.
-  List<Map<String, dynamic>> _collectMeaningful(Element element) {
+  Element? _descendToSemanticRoot(Element element) {
     final type = element.widget.runtimeType.toString();
-
-    if (_isFrameworkInternal(type)) {
-      // Pass through: gather meaningful nodes from children directly
-      final results = <Map<String, dynamic>>[];
-      element.visitChildren((child) => results.addAll(_collectMeaningful(child)));
-      return results;
+    if (_kTransparentWidgetTypes.contains(type) ||
+        _kExcludeSubtrees.contains(type) ||
+        _isWrapperType(type) ||
+        type == 'ScreenMonitor') {
+      Element? found;
+      element.visitChildElements((child) {
+        found ??= _descendToSemanticRoot(child);
+      });
+      return found;
     }
-
-    // Build the node for this meaningful widget
-    final node = <String, dynamic>{'widget': type};
-
-    if (element.widget is Text) {
-      final v = (element.widget as Text).data;
-      if (v != null && v.isNotEmpty) node['value'] = v;
-    } else if (element.widget is EditableText) {
-      node['value'] = (element.widget as EditableText).controller.text;
-    }
-
-    final children = <Map<String, dynamic>>[];
-    element.visitChildren((child) => children.addAll(_collectMeaningful(child)));
-    if (children.isNotEmpty) node['children'] = children;
-
-    return [node];
-  }
-
-  Map<String, dynamic> _buildTree(Element root) {
-    final nodes = _collectMeaningful(root);
-    if (nodes.length == 1) return nodes.first;
-    // Rare: multiple top-level meaningful nodes → wrap in a root
-    return {'widget': 'Root', 'children': nodes};
+    return element;
   }
 
   // ── Persistence ─────────────────────────────────────────────────────────────
 
   /// Returns the external app-specific root, falling back to internal Documents.
   Future<Directory> _baseDir() async {
-    if (!kIsWeb) {
+    if (!kIsWeb && Platform.isAndroid) {
       final ext = await getExternalStorageDirectory();
       if (ext != null) return ext;
     }
@@ -180,14 +116,8 @@ class ScreenCaptureService extends ChangeNotifier {
     await dir.create(recursive: true);
     final filePath = p.join(dir.path, '$screenName.json');
 
-    final payload = {
-      'screen':      screenName,
-      'captured_at': capturedAt.toIso8601String(),
-      'tree':        tree,
-    };
-
     await File(filePath).writeAsString(
-      const JsonEncoder.withIndent('  ').convert(payload),
+      const JsonEncoder.withIndent('  ').convert(tree),
     );
     return filePath;
   }
@@ -207,4 +137,596 @@ class ScreenCaptureService extends ChangeNotifier {
       return null;
     }
   }
+
+  void _scheduleScreenshot(String screenName, DateTime captureTime) {
+    _captureGeneration += 1;
+    final generation = _captureGeneration;
+
+    _screenshotDebounceTimer?.cancel();
+    _screenshotDebounceTimer = Timer(const Duration(milliseconds: 450), () async {
+      if (generation != _captureGeneration) {
+        return;
+      }
+
+      final pngPath = await _saveScreenshot(screenName);
+      if (generation != _captureGeneration) {
+        return;
+      }
+
+      lastPngPath = pngPath;
+      lastCapturedAt = captureTime;
+      notifyListeners();
+      debugPrint('[CAPTURE] $screenName → png: $pngPath');
+    });
+  }
+}
+
+const Set<String> _kTransparentWidgetTypes = {
+  'Align',
+  'AnimatedPadding',
+  'AspectRatio',
+  'Builder',
+  'Center',
+  'ClipRect',
+  'ColoredBox',
+  'ConstrainedBox',
+  'Container',
+  'CupertinoPageTransition',
+  'DecoratedBox',
+  'DecoratedBoxTransition',
+  'DefaultTextStyle',
+  'Directionality',
+  'Expanded',
+  'ExcludeFocus',
+  'Flexible',
+  'Focus',
+  'FocusScope',
+  'FocusTraversalGroup',
+  'FractionallySizedBox',
+  'GestureDetector',
+  'IconTheme',
+  'Ink',
+  'InputDecorator',
+  'IntrinsicHeight',
+  'LimitedBox',
+  'ListBody',
+  'ListenableBuilder',
+  'MediaQuery',
+  'MatrixTransition',
+  'MetaData',
+  'MouseRegion',
+  'Offstage',
+  'Opacity',
+  'Overlay',
+  'OverlayPortal',
+  'Padding',
+  'PageStorage',
+  'PhysicalModel',
+  'PhysicalShape',
+  'Positioned',
+  'PositionedDirectional',
+  'PrimaryScrollController',
+  'RepaintBoundary',
+  'RestorationScope',
+  'SafeArea',
+  'Scaffold',
+  'ScaffoldMessenger',
+  'ScrollConfiguration',
+  'Scrollable',
+  'ScrollNotificationObserver',
+  'Scrollbar',
+  'SizedBox',
+  'SingleChildScrollView',
+  'SliverPadding',
+  'SliverList',
+  'Stack',
+  'StretchEffect',
+  'StretchingOverscrollIndicator',
+  'TabBarView',
+  'TextFieldTapRegion',
+  'TextSelectionGestureDetector',
+  'Theme',
+  'TickerMode',
+  'Transform',
+  'ValueListenableBuilder',
+  'Viewport',
+  'WidgetsApp',
+};
+
+const Set<String> _kExcludeSubtrees = {
+  '_DebugCaptureStatus',
+};
+
+const Set<String> _kButtonWidgetTypes = {
+  'BackButton',
+  'ElevatedButton',
+  'FilledButton',
+  'FilledButton.tonal',
+  'IconButton',
+  'OutlinedButton',
+  'PopupMenuButton',
+  'TextButton',
+};
+
+const Set<String> _kFieldWidgetTypes = {
+  'TextFormField',
+};
+
+const Set<String> _kListWidgetTypes = {
+  'ListTile',
+};
+
+@visibleForTesting
+Map<String, dynamic> buildSemanticScreenSnapshot(
+  Element root, {
+  required String screenName,
+}) {
+  final semanticTree = _semanticNodeForElement(root);
+  final flattened = _collectSemanticFacts(semanticTree);
+
+  return {
+    'screen': screenName,
+    'captured_at': DateTime.now().toIso8601String(),
+    'semantic': {
+      'title': flattened.primaryTitle,
+      'buttons': flattened.buttons,
+      'checkboxes': flattened.checkboxes,
+      'fields': flattened.fields,
+      'lists': flattened.lists,
+      'texts': flattened.texts,
+    },
+  };
+}
+
+_SemanticNode? _semanticNodeForElement(Element element) {
+  final type = element.widget.runtimeType.toString();
+
+  if (_kExcludeSubtrees.contains(type)) {
+    return null;
+  }
+
+  if (type == 'Text') {
+    final text = (element.widget as Text).data?.trim();
+    if (text == null || text.isEmpty) return null;
+    return _SemanticNode(role: 'text', text: text);
+  }
+
+  if (type == 'AppBar') {
+    final title = _extractAppBarTitle(element.widget);
+    return _SemanticNode(
+      role: 'header',
+      text: title,
+    );
+  }
+
+  if (_kButtonWidgetTypes.contains(type)) {
+    final label = _extractButtonLabel(element);
+    final metadata = <String, dynamic>{
+      'kind': _buttonKind(type),
+      'enabled': _isButtonEnabled(element.widget),
+    };
+    return _SemanticNode(
+      role: 'button',
+      text: label,
+      metadata: metadata,
+    );
+  }
+
+  if (_kFieldWidgetTypes.contains(type)) {
+    final labels = _extractFieldLabels(element);
+    final value = _extractEditableValue(element);
+    final secure = _isSensitiveField(labels, value, element.widget);
+    return _SemanticNode(
+      role: 'field',
+      text: labels.isEmpty ? null : labels.first,
+      value: secure ? _redactValue(value) : value,
+      metadata: {
+        'labels': labels,
+        'secure': secure,
+        'kind': 'text_field',
+      },
+    );
+  }
+
+  if (type == 'CheckboxListTile') {
+    final widget = element.widget as CheckboxListTile;
+    final labels = _extractCheckboxLabels(widget, element);
+    return _SemanticNode(
+      role: 'checkbox',
+      text: labels.isEmpty ? null : labels.first,
+      value: widget.value == true ? 'checked' : 'unchecked',
+      metadata: {
+        'checked': widget.value == true,
+        'labels': labels,
+        'enabled': widget.onChanged != null,
+        'kind': 'checkbox_list_tile',
+      },
+    );
+  }
+
+  if (type == 'Checkbox') {
+    return null;
+  }
+
+  if (_kListWidgetTypes.contains(type)) {
+    final item = element.widget as ListTile;
+    final labels = _extractListTileLabels(item, element);
+    return _SemanticNode(
+      role: 'list_item',
+      text: labels.isEmpty ? null : labels.first,
+      metadata: {
+        if (labels.isNotEmpty) 'labels': labels,
+        'kind': 'list_item',
+      },
+    );
+  }
+
+  if (type == 'TextField' || type == 'EditableText') {
+    return null;
+  }
+
+  if (type.startsWith('_')) {
+    final children = _semanticChildrenOf(element);
+    if (children.isEmpty) return null;
+    return _SemanticNode(role: 'group', children: children);
+  }
+
+  if (_kTransparentWidgetTypes.contains(type) || _isWrapperType(type)) {
+    final children = _semanticChildrenOf(element);
+    if (children.isEmpty) return null;
+    if (children.length == 1) return children.first;
+    return _SemanticNode(role: 'group', children: children);
+  }
+
+  final children = _semanticChildrenOf(element);
+  if (children.isEmpty) {
+    return null;
+  }
+
+  return _SemanticNode(
+    role: _isProbablyScreen(type) ? 'screen' : 'group',
+    text: _isProbablyScreen(type) ? type : null,
+    children: children,
+  );
+}
+
+List<_SemanticNode> _semanticChildrenOf(Element element) {
+  final children = <_SemanticNode>[];
+  element.visitChildren((child) {
+    final childNode = _semanticNodeForElement(child);
+    if (childNode != null) {
+      children.add(childNode);
+    }
+  });
+  return children;
+}
+
+bool _isWrapperType(String type) {
+  return type.startsWith('NotificationListener<') ||
+      type.startsWith('ValueListenableBuilder<') ||
+      type.startsWith('ChangeNotifierProvider<') ||
+      type.startsWith('Consumer<') ||
+      type.startsWith('StreamBuilder<') ||
+      type.startsWith('AnnotatedRegion<') ||
+      type.startsWith('InheritedTheme') ||
+      type.startsWith('HeroControllerScope') ||
+      type.startsWith('RouteAware');
+}
+
+bool _isProbablyScreen(String type) {
+  return type.endsWith('Screen') || type.endsWith('Page');
+}
+
+String? _extractAppBarTitle(Widget widget) {
+  if (widget is AppBar) {
+    return _firstTextFromWidget(widget.title);
+  }
+  return null;
+}
+
+String? _extractButtonLabel(Element element) {
+  final widget = element.widget;
+
+  if (widget is BackButton) {
+    return 'Back';
+  }
+
+  if (widget is IconButton) {
+    final tooltip = widget.tooltip?.trim();
+    if (tooltip != null && tooltip.isNotEmpty) {
+      return tooltip;
+    }
+  }
+
+  final label = _firstTextInSubtree(element);
+  if (label != null && label.isNotEmpty) {
+    return label;
+  }
+
+  return widget.runtimeType.toString();
+}
+
+String _buttonKind(String type) {
+  switch (type) {
+    case 'BackButton':
+      return 'back';
+    case 'ElevatedButton':
+    case 'FilledButton':
+    case 'FilledButton.tonal':
+      return 'primary';
+    case 'OutlinedButton':
+      return 'secondary';
+    case 'TextButton':
+      return 'text';
+    case 'IconButton':
+      return 'icon';
+    case 'PopupMenuButton':
+      return 'menu';
+    default:
+      return 'button';
+  }
+}
+
+bool _isButtonEnabled(Object widget) {
+  if (widget is BackButton) return true;
+  if (widget is ElevatedButton) return widget.onPressed != null;
+  if (widget is FilledButton) return widget.onPressed != null;
+  if (widget is OutlinedButton) return widget.onPressed != null;
+  if (widget is TextButton) return widget.onPressed != null;
+  if (widget is IconButton) return widget.onPressed != null;
+  if (widget is PopupMenuButton) return true;
+  return true;
+}
+
+List<String> _extractFieldLabels(Element element) {
+  final labels = <String>[];
+
+  if (labels.isEmpty) {
+    _addTextIfPresent(labels, _firstTextInSubtree(element));
+  }
+
+  return labels;
+}
+
+List<String> _extractCheckboxLabels(CheckboxListTile widget, Element element) {
+  final labels = <String>[];
+
+  _addTextIfPresent(labels, _firstTextFromWidget(widget.title));
+  _addTextIfPresent(labels, _firstTextFromWidget(widget.subtitle));
+
+  if (labels.isEmpty) {
+    _addTextIfPresent(labels, _firstTextInSubtree(element));
+  }
+
+  return labels;
+}
+
+List<String> _extractListTileLabels(ListTile widget, Element element) {
+  final labels = <String>[];
+
+  _addTextIfPresent(labels, _firstTextFromWidget(widget.title));
+  _addTextIfPresent(labels, _firstTextFromWidget(widget.subtitle));
+
+  if (labels.isEmpty) {
+    _addTextIfPresent(labels, _firstTextInSubtree(element));
+  }
+
+  return labels;
+}
+
+void _addTextIfPresent(List<String> values, String? text) {
+  final trimmed = text?.trim();
+  if (trimmed != null && trimmed.isNotEmpty) {
+    values.add(trimmed);
+  }
+}
+
+String? _firstTextFromWidget(Widget? widget) {
+  if (widget is Text) {
+    final text = widget.data?.trim();
+    if (text != null && text.isNotEmpty) {
+      return text;
+    }
+  }
+  return null;
+}
+
+String? _firstTextInSubtree(Element element) {
+  String? found;
+
+  void visit(Element current) {
+    if (found != null) return;
+
+    final widget = current.widget;
+    if (widget is Text) {
+      final text = widget.data?.trim();
+      if (text != null && text.isNotEmpty) {
+        found = text;
+        return;
+      }
+    }
+
+    current.visitChildren(visit);
+  }
+
+  element.visitChildren(visit);
+  return found;
+}
+
+String _extractEditableValue(Element element, [List<_SemanticNode> children = const []]) {
+  final widget = element.widget;
+  if (widget is TextFormField) {
+    final controllerValue = widget.controller?.text;
+    if (controllerValue != null && controllerValue.isNotEmpty) {
+      return controllerValue;
+    }
+  }
+  if (widget is TextField) {
+    final controllerValue = widget.controller?.text;
+    if (controllerValue != null && controllerValue.isNotEmpty) {
+      return controllerValue;
+    }
+  }
+  if (widget is EditableText) {
+    return widget.controller.text;
+  }
+  for (final child in children) {
+    final value = child.value;
+    if (value != null && value.isNotEmpty) {
+      return value;
+    }
+    final nested = _extractValueFromNode(child);
+    if (nested != null && nested.isNotEmpty) {
+      return nested;
+    }
+  }
+  return '';
+}
+
+String? _extractValueFromNode(_SemanticNode node) {
+  if (node.value != null && node.value!.isNotEmpty) {
+    return node.value;
+  }
+  for (final child in node.children) {
+    final nested = _extractValueFromNode(child);
+    if (nested != null && nested.isNotEmpty) {
+      return nested;
+    }
+  }
+  return null;
+}
+
+bool _isSensitiveField(List<String> labels, String value, Object widget) {
+  final joined = '${labels.join(' ')} $value ${widget.runtimeType}'.toLowerCase();
+  const sensitiveTokens = [
+    'password',
+    'passcode',
+    'pin',
+    'cvv',
+    'cvc',
+    'card number',
+    'credit card',
+    'secret',
+    'otp',
+    'token',
+  ];
+
+  return sensitiveTokens.any(joined.contains);
+}
+
+String _redactValue(String value) {
+  if (value.isEmpty) return value;
+  if (value.length <= 4) return '••••';
+  return '••••${value.substring(value.length - 4)}';
+}
+
+_SemanticFacts _collectSemanticFacts(_SemanticNode? node) {
+  final facts = _SemanticFacts();
+  if (node == null) return facts;
+
+  void visit(_SemanticNode current) {
+    final text = current.text?.trim();
+    switch (current.role) {
+      case 'header':
+        if (facts.primaryTitle == null && text != null && text.isNotEmpty) {
+          facts.primaryTitle = text;
+          facts._capturedTexts.add(text);
+        }
+        break;
+      case 'button':
+        final buttonEntry = {
+          if (text != null && text.isNotEmpty) 'label': text,
+          if (current.metadata != null) ...current.metadata!,
+        };
+        facts.buttons.add(buttonEntry);
+        if (text != null && text.isNotEmpty) {
+          facts._capturedTexts.add(text);
+        }
+        break;
+      case 'field':
+        final fieldEntry = {
+          if (text != null && text.isNotEmpty) 'label': text,
+          if (current.value != null) 'value': current.value,
+          if (current.metadata != null) ...current.metadata!,
+        };
+        facts.fields.add(fieldEntry);
+        if (text != null && text.isNotEmpty) {
+          facts._capturedTexts.add(text);
+        }
+        break;
+      case 'toggle':
+      case 'checkbox':
+        final toggleEntry = {
+          if (text != null && text.isNotEmpty) 'label': text,
+          if (current.metadata != null) ...current.metadata!,
+        };
+        facts.checkboxes.add(toggleEntry);
+        if (text != null && text.isNotEmpty) {
+          facts._capturedTexts.add(text);
+        }
+        break;
+      case 'list_item':
+        final listEntry = {
+          if (text != null && text.isNotEmpty) 'title': text,
+          if (current.metadata != null) ...current.metadata!,
+        };
+        facts.lists.add(listEntry);
+        if (text != null && text.isNotEmpty) {
+          facts._capturedTexts.add(text);
+        }
+        break;
+      case 'text':
+        if (text != null &&
+            text.isNotEmpty &&
+            !facts._capturedTexts.contains(text)) {
+          facts.texts.add(text);
+        }
+        break;
+      case 'screen':
+      case 'group':
+        break;
+    }
+
+    for (final child in current.children) {
+      visit(child);
+    }
+  }
+
+  visit(node);
+  facts.texts = facts.texts.toSet().toList();
+  return facts;
+}
+
+class _SemanticNode {
+  final String role;
+  final String? text;
+  final String? value;
+  final Map<String, dynamic>? metadata;
+  final List<_SemanticNode> children;
+
+  _SemanticNode({
+    required this.role,
+    this.text,
+    this.value,
+    this.metadata,
+    List<_SemanticNode>? children,
+  }) : children = children ?? const [];
+
+  Map<String, dynamic> toJson() => {
+        'role': role,
+        if (text != null && text!.isNotEmpty) 'text': text,
+        if (value != null && value!.isNotEmpty) 'value': value,
+        if (metadata != null && metadata!.isNotEmpty) 'metadata': metadata,
+        if (children.isNotEmpty) 'children': children.map((c) => c.toJson()).toList(),
+      };
+}
+
+class _SemanticFacts {
+  String? primaryTitle;
+  List<Map<String, dynamic>> buttons = [];
+  List<Map<String, dynamic>> checkboxes = [];
+  List<Map<String, dynamic>> fields = [];
+  List<Map<String, dynamic>> lists = [];
+  List<String> texts = [];
+  final Set<String> _capturedTexts = <String>{};
 }
