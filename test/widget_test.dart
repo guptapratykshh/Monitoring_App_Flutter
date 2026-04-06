@@ -2,15 +2,13 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 
 import 'package:revrag_monitoring_demo/main.dart';
+import 'package:revrag_monitoring_demo/screen_capture_service.dart';
 
 void main() {
   testWidgets('shows welcome screen entry point', (WidgetTester tester) async {
     await tester.pumpWidget(
       ChangeNotifierProvider(
-        create: (_) => StructureProvider(
-          enableScreenshotCapture: false,
-          enableTreeLogging: false,
-        ),
+        create: (_) => ScreenCaptureService(),
         child: const MonitoringDemoApp(enableEmbedIntegration: false),
       ),
     );
