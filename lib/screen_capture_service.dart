@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:embed_flutter/embed_flutter.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
@@ -9,14 +10,16 @@ import 'package:path_provider/path_provider.dart';
 import 'package:screenshot/screenshot.dart';
 
 /// Captures the widget tree as a JSON file and takes a PNG screenshot,
-/// both saved to the device's external app storage:
+/// both saved to the device's external app storage, then emits a debounced
+/// widget-tree snapshot event for backend upload:
 ///   `<external>/ss/<SCREEN>.png`
 ///   `<external>/screenstructure/<SCREEN>.json`
-/// Triggered exactly once per screen landing.
+/// The backend event is grouped by screen so rapid updates do not upload
+/// every intermediate screenshot.
 class ScreenCaptureService extends ChangeNotifier {
   final ScreenshotController screenshotController = ScreenshotController();
-  Timer? _screenshotDebounceTimer;
-  int _captureGeneration = 0;
+  final Map<String, Timer> _screenshotDebounceTimers = {};
+  final Map<String, int> _captureGenerations = {};
 
   // Last capture metadata (shown in the debug overlay)
   String? lastScreen;
@@ -27,7 +30,10 @@ class ScreenCaptureService extends ChangeNotifier {
 
   @override
   void dispose() {
-    _screenshotDebounceTimer?.cancel();
+    for (final timer in _screenshotDebounceTimers.values) {
+      timer.cancel();
+    }
+    _screenshotDebounceTimers.clear();
     super.dispose();
   }
 
@@ -42,6 +48,8 @@ class ScreenCaptureService extends ChangeNotifier {
       if (screenRoot == null) return;
 
       final now = DateTime.now();
+      final flowName = EmbedRouteManager().currentFlow;
+      final snapshotsEnabled = EmbedWidget.isWidgetTreeSnapshotEnabled;
       final snapshot = buildSemanticScreenSnapshot(
         screenRoot,
         screenName: screenName,
@@ -54,17 +62,36 @@ class ScreenCaptureService extends ChangeNotifier {
         'fields=${(snapshot['semantic']?['fields'] as List?)?.length ?? 0}',
       );
 
-      final jsonPath = await _saveJson(screenName, snapshot, now);
+      if (snapshotsEnabled) {
+        final jsonPath = await _saveJson(screenName, snapshot, now);
 
-      lastScreen     = screenName;
-      lastJsonPath   = jsonPath;
-      lastCapturedAt = now;
-      captureCount  += 1;
-      notifyListeners();
+        lastScreen = screenName;
+        lastJsonPath = jsonPath;
+        lastCapturedAt = now;
+        captureCount += 1;
+        notifyListeners();
 
-      _scheduleScreenshot(screenName, now);
+        _scheduleScreenshot(screenName, snapshot, now, flowName);
+      }
 
-      debugPrint('[CAPTURE] $screenName → json: $jsonPath');
+      embedEvent(
+        EventKeys.ANALYTICS_DATA,
+        AnalyticsDataEventPayload(
+          event_name: 'screen_open',
+          data: {
+            'screen': screenName,
+            'screen_name': screenName,
+            'route': EmbedRouteManager().currentRoute,
+          },
+        ),
+        flowName: flowName,
+      );
+
+      if (snapshotsEnabled) {
+        debugPrint('[CAPTURE] $screenName → json: $lastJsonPath');
+      } else {
+        debugPrint('[CAPTURE] $screenName → snapshots disabled');
+      }
     } catch (e) {
       debugPrint('[CAPTURE] error for $screenName: $e');
     }
@@ -111,8 +138,8 @@ class ScreenCaptureService extends ChangeNotifier {
     Map<String, dynamic> tree,
     DateTime capturedAt,
   ) async {
-    final base    = await _baseDir();
-    final dir     = Directory(p.join(base.path, 'screenstructure'));
+    final base = await _baseDir();
+    final dir = Directory(p.join(base.path, 'screenstructure'));
     await dir.create(recursive: true);
     final filePath = p.join(dir.path, '$screenName.json');
 
@@ -126,8 +153,8 @@ class ScreenCaptureService extends ChangeNotifier {
     if (kIsWeb) return null;
 
     try {
-      final base    = await _baseDir();
-      final dir     = Directory(p.join(base.path, 'ss'));
+      final base = await _baseDir();
+      final dir = Directory(p.join(base.path, 'ss'));
       await dir.create(recursive: true);
       final fileName = '$screenName.png';
       await screenshotController.captureAndSave(dir.path, fileName: fileName);
@@ -138,18 +165,24 @@ class ScreenCaptureService extends ChangeNotifier {
     }
   }
 
-  void _scheduleScreenshot(String screenName, DateTime captureTime) {
-    _captureGeneration += 1;
-    final generation = _captureGeneration;
+  void _scheduleScreenshot(
+    String screenName,
+    Map<String, dynamic> snapshot,
+    DateTime captureTime,
+    String? flowName,
+  ) {
+    final generation = (_captureGenerations[screenName] ?? 0) + 1;
+    _captureGenerations[screenName] = generation;
 
-    _screenshotDebounceTimer?.cancel();
-    _screenshotDebounceTimer = Timer(const Duration(milliseconds: 450), () async {
-      if (generation != _captureGeneration) {
+    _screenshotDebounceTimers[screenName]?.cancel();
+    _screenshotDebounceTimers[screenName] =
+        Timer(EventHelper.widgetTreeSnapshotDebounceDuration, () async {
+      if (_captureGenerations[screenName] != generation) {
         return;
       }
 
       final pngPath = await _saveScreenshot(screenName);
-      if (generation != _captureGeneration) {
+      if (_captureGenerations[screenName] != generation) {
         return;
       }
 
@@ -157,6 +190,18 @@ class ScreenCaptureService extends ChangeNotifier {
       lastCapturedAt = captureTime;
       notifyListeners();
       debugPrint('[CAPTURE] $screenName → png: $pngPath');
+
+      embedEvent(
+        EventKeys.WIDGET_TREE_SNAPSHOT,
+        WidgetTreeSnapshotEventPayload(
+          screen_name: screenName,
+          widget_tree: jsonEncode(snapshot),
+          screenshot_path: pngPath,
+        ),
+        flowName: flowName,
+      );
+
+      _screenshotDebounceTimers.remove(screenName);
     });
   }
 }
@@ -553,7 +598,8 @@ String? _firstTextInSubtree(Element element) {
   return found;
 }
 
-String _extractEditableValue(Element element, [List<_SemanticNode> children = const []]) {
+String _extractEditableValue(Element element,
+    [List<_SemanticNode> children = const []]) {
   final widget = element.widget;
   if (widget is TextFormField) {
     final controllerValue = widget.controller?.text;
@@ -597,7 +643,8 @@ String? _extractValueFromNode(_SemanticNode node) {
 }
 
 bool _isSensitiveField(List<String> labels, String value, Object widget) {
-  final joined = '${labels.join(' ')} $value ${widget.runtimeType}'.toLowerCase();
+  final joined =
+      '${labels.join(' ')} $value ${widget.runtimeType}'.toLowerCase();
   const sensitiveTokens = [
     'password',
     'passcode',
@@ -717,7 +764,8 @@ class _SemanticNode {
         if (text != null && text!.isNotEmpty) 'text': text,
         if (value != null && value!.isNotEmpty) 'value': value,
         if (metadata != null && metadata!.isNotEmpty) 'metadata': metadata,
-        if (children.isNotEmpty) 'children': children.map((c) => c.toJson()).toList(),
+        if (children.isNotEmpty)
+          'children': children.map((c) => c.toJson()).toList(),
       };
 }
 

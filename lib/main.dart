@@ -1,16 +1,22 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'dart:io';
 import 'dart:async';
 import 'package:provider/provider.dart';
 import 'package:screenshot/screenshot.dart';
 import 'package:embed_flutter/embed_flutter.dart';
+import 'package:embed_flutter/src/services/embed_config_service.dart';
 
 import 'screen_capture_service.dart';
 
 const String _demoApiKey = String.fromEnvironment(
   'REVRAG_EMBED_API_KEY',
   defaultValue: 'key_embed_revrag_test_key',
+);
+const String _demoEmbedUrl = String.fromEnvironment(
+  'REVRAG_EMBED_URL',
+  defaultValue: '',
 );
 const String _demoFlowName = 'monitoring_demo';
 const String _demoStartRoute = String.fromEnvironment(
@@ -21,10 +27,87 @@ const bool _demoAutoFill = bool.fromEnvironment(
   'REVRAG_DEMO_AUTOFILL',
   defaultValue: false,
 );
+const bool _demoStartOfflineSnapshots = bool.fromEnvironment(
+  'REVRAG_DEMO_SNAPSHOT_OFFLINE',
+  defaultValue: false,
+);
+const int _demoSnapshotAutoRecoverMs = int.fromEnvironment(
+  'REVRAG_DEMO_SNAPSHOT_AUTO_RECOVER_MS',
+  defaultValue: 0,
+);
+const bool _demoSimulateSnapshotBackend = bool.fromEnvironment(
+  'REVRAG_DEMO_SNAPSHOT_SIMULATE_BACKEND',
+  defaultValue: false,
+);
 
-void main() {
+class _SnapshotNetworkDebugController {
+  static final Future<bool> Function(
+    Map<String, dynamic> data,
+    String apiKey, {
+    String? baseUrl,
+  }) _onlineSender = EventHelper.sendUserContextUpdate;
+
+  static bool _offline = _demoStartOfflineSnapshots;
+
+  static bool get isOffline => _offline;
+
+  static void initialize() {
+    if (_demoSimulateSnapshotBackend) {
+      EmbedWidget.debugIsLiveOverride = true;
+      EmbedWidget.debugIsWidgetTreeSnapshotEnabledOverride = true;
+    }
+
+    setOffline(_offline);
+    if (_offline && _demoSnapshotAutoRecoverMs > 0) {
+      Timer(Duration(milliseconds: _demoSnapshotAutoRecoverMs), () async {
+        setOffline(false);
+        await flushNow();
+      });
+    }
+  }
+
+  static void setOffline(bool offline) {
+    _offline = offline;
+    debugPrint('[SNAPSHOT-NETWORK] mode=${offline ? "offline" : "online"}');
+    if (offline) {
+      EventHelper.sendUserContextUpdate =
+          (_, __, {String? baseUrl}) async => false;
+      return;
+    }
+
+    if (_demoSimulateSnapshotBackend) {
+      EventHelper.sendUserContextUpdate = (
+        data,
+        apiKey, {
+        baseUrl,
+      }) async {
+        debugPrint(
+          '[SNAPSHOT-NETWORK] simulated backend accepted '
+          '${data['context']?['screen']}',
+        );
+        return true;
+      };
+      return;
+    }
+
+    EventHelper.sendUserContextUpdate = _onlineSender;
+  }
+
+  static Future<void> flushNow() async {
+    await EventHelper.flushWidgetTreeSnapshotQueue();
+  }
+}
+
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  embedInitialize(_demoApiKey, flowName: _demoFlowName);
+  EmbedConfigService().setAppUserId('revrag_monitoring_demo_user');
+  final resolvedEmbedUrl = await _resolveDemoEmbedUrl();
+  embedInitialize(
+    _demoApiKey,
+    flowName: _demoFlowName,
+    embedUrl: resolvedEmbedUrl,
+  );
+  _SnapshotNetworkDebugController.initialize();
   runApp(
     ChangeNotifierProvider(
       create: (_) => ScreenCaptureService(),
@@ -46,6 +129,17 @@ void main() {
       flowName: _demoFlowName,
     );
   });
+}
+
+Future<String> _resolveDemoEmbedUrl() async {
+  if (_demoEmbedUrl.isNotEmpty) {
+    return _demoEmbedUrl;
+  }
+
+  // Prefer the local backend used by this workspace so published screen and
+  // route events land in the same sandbox instance as the frontend.
+  const localBackendUrl = 'http://127.0.0.1:8000';
+  return localBackendUrl;
 }
 
 // ── Monitoring wrapper ────────────────────────────────────────────────────────
@@ -114,7 +208,8 @@ class _DebugCaptureStatus extends StatelessWidget {
             children: [
               Text(
                 'Screen: ${svc.lastScreen}',
-                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                style:
+                    const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
               ),
               const SizedBox(height: 4),
               Text(
@@ -135,13 +230,110 @@ class _DebugCaptureStatus extends StatelessWidget {
                     }
                   },
                   icon: const Icon(Icons.copy, size: 14),
-                  label: const Text('Copy JSON path', style: TextStyle(fontSize: 11)),
+                  label: const Text('Copy JSON path',
+                      style: TextStyle(fontSize: 11)),
                 ),
               ],
             ],
           ),
         );
       },
+    );
+  }
+}
+
+class _SnapshotNetworkDebugPanel extends StatefulWidget {
+  const _SnapshotNetworkDebugPanel();
+
+  @override
+  State<_SnapshotNetworkDebugPanel> createState() =>
+      _SnapshotNetworkDebugPanelState();
+}
+
+class _SnapshotNetworkDebugPanelState
+    extends State<_SnapshotNetworkDebugPanel> {
+  Timer? _pollTimer;
+  int _queueCount = 0;
+  bool get _offline => _SnapshotNetworkDebugController.isOffline;
+
+  @override
+  void initState() {
+    super.initState();
+    _refreshQueueCount();
+    _pollTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted) return;
+      _refreshQueueCount();
+    });
+  }
+
+  @override
+  void dispose() {
+    _pollTimer?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _refreshQueueCount() async {
+    setState(() {
+      _queueCount = EventHelper.widgetTreeSnapshotQueueCount;
+    });
+  }
+
+  Future<void> _goOffline() async {
+    _SnapshotNetworkDebugController.setOffline(true);
+    await _refreshQueueCount();
+  }
+
+  Future<void> _goOnlineAndFlush() async {
+    _SnapshotNetworkDebugController.setOffline(false);
+    await _SnapshotNetworkDebugController.flushNow();
+    await _refreshQueueCount();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!kDebugMode) return const SizedBox.shrink();
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: const Color.fromRGBO(0, 0, 0, 0.05),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: Colors.black12),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            'Snapshot uploads: ${_offline ? "OFFLINE" : "ONLINE"}',
+            style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            'Queued screens: $_queueCount',
+            style: const TextStyle(fontSize: 11, color: Colors.black54),
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              OutlinedButton(
+                onPressed: _offline ? null : _goOffline,
+                child: const Text('Go Offline'),
+              ),
+              FilledButton.tonal(
+                onPressed: _offline ? _goOnlineAndFlush : _goOnlineAndFlush,
+                child: const Text('Go Online + Flush'),
+              ),
+              TextButton(
+                onPressed: _refreshQueueCount,
+                child: const Text('Refresh Count'),
+              ),
+            ],
+          ),
+        ],
+      ),
     );
   }
 }
@@ -172,8 +364,8 @@ class MonitoringDemoApp extends StatelessWidget {
           WelcomeScreen.routeName: (_) => const WelcomeScreen(),
           FormScreen.routeName: (_) => const FormScreen(),
           BannerScreen.routeName: (_) => const BannerScreen(),
-          PaymentCheckoutScreen.routeName: (_) =>
-              const PaymentCheckoutScreen(),
+          PaymentCheckoutScreen.routeName: (_) => const PaymentCheckoutScreen(),
+          FormSubmitSuccessScreen.routeName: (_) => const FormSubmitSuccessScreen(),
         },
       ),
     );
@@ -182,7 +374,17 @@ class MonitoringDemoApp extends StatelessWidget {
 
     return EmbedWidget(
       showEmbedWidget: true,
-      showOnAllRoutes: true,
+      showOnAllRoutes: false,
+      usePlatformRouteAllowlist: true,
+      enabledRoutes: {
+        _demoFlowName: [
+          WelcomeScreen.routeName,
+          FormScreen.routeName,
+          BannerScreen.routeName,
+          PaymentCheckoutScreen.routeName,
+        ],
+      },
+      disabledRoutes: const [FormSubmitSuccessScreen.routeName],
       child: app,
     );
   }
@@ -233,6 +435,8 @@ class WelcomeScreen extends StatelessWidget {
               ),
               const SizedBox(height: 20),
               const _DebugCaptureStatus(),
+              const SizedBox(height: 12),
+              const _SnapshotNetworkDebugPanel(),
             ],
           ),
         ),
@@ -346,11 +550,70 @@ class _FormScreenState extends State<FormScreen> {
               SizedBox(
                 width: double.infinity,
                 child: FilledButton(
-                  onPressed: () {},
+                  onPressed: () => Navigator.of(context).push(
+                    MaterialPageRoute(
+                      builder: (_) => const FormSubmitSuccessScreen(),
+                    ),
+                  ),
                   child: const Text('SUBMIT DATA'),
                 ),
               ),
+              const SizedBox(height: 20),
+              const _DebugCaptureStatus(),
+              const SizedBox(height: 12),
+              const _SnapshotNetworkDebugPanel(),
             ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class FormSubmitSuccessScreen extends StatelessWidget {
+  const FormSubmitSuccessScreen({super.key});
+  static const String routeName = '/form-submit-success';
+
+  @override
+  Widget build(BuildContext context) {
+    return ScreenMonitor(
+      screenName: 'FORM_SUBMIT_SUCCESS_SCREEN',
+      child: Scaffold(
+        appBar: AppBar(title: const Text('Submission Complete')),
+        body: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                const Icon(
+                  Icons.check_circle_outline,
+                  size: 72,
+                  color: Colors.green,
+                ),
+                const SizedBox(height: 16),
+                const Text(
+                  'Form submitted successfully.',
+                  style: TextStyle(fontSize: 20, fontWeight: FontWeight.w600),
+                  textAlign: TextAlign.center,
+                ),
+                const SizedBox(height: 10),
+                const Text(
+                  'This is a sample post-submit screen and the in-app embedded widget is disabled here.',
+                  textAlign: TextAlign.center,
+                ),
+                const SizedBox(height: 24),
+                FilledButton.tonal(
+                  onPressed: () =>
+                      Navigator.pushNamedAndRemoveUntil(
+                    context,
+                    WelcomeScreen.routeName,
+                    (route) => false,
+                  ),
+                  child: const Text('Back to Welcome'),
+                ),
+              ],
+            ),
           ),
         ),
       ),
@@ -482,6 +745,23 @@ class _PaymentCheckoutScreenState extends State<PaymentCheckoutScreen> {
     );
   }
 
+  Future<void> _openSubmitSuccessScreen() async {
+    if (!mounted) return;
+    try {
+      await Navigator.of(context, rootNavigator: true).push(
+        MaterialPageRoute(
+          builder: (_) => const FormSubmitSuccessScreen(),
+          settings: const RouteSettings(name: FormSubmitSuccessScreen.routeName),
+        ),
+      );
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Unable to open success screen')),
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return ScreenMonitor(
@@ -535,8 +815,7 @@ class _PaymentCheckoutScreenState extends State<PaymentCheckoutScreen> {
                   Expanded(
                     child: TextFormField(
                       controller: _expiryController,
-                      decoration:
-                          const InputDecoration(labelText: 'MM/YY'),
+                      decoration: const InputDecoration(labelText: 'MM/YY'),
                     ),
                   ),
                   const SizedBox(width: 10),
@@ -608,12 +887,14 @@ class _PaymentCheckoutScreenState extends State<PaymentCheckoutScreen> {
                 width: double.infinity,
                 height: 50,
                 child: FilledButton(
-                  onPressed: () {
-                    _scheduleSemanticCapture();
-                  },
+                  onPressed: _openSubmitSuccessScreen,
                   child: const Text('PAY SECURELY NOW'),
                 ),
               ),
+              const SizedBox(height: 20),
+              const _DebugCaptureStatus(),
+              const SizedBox(height: 12),
+              const _SnapshotNetworkDebugPanel(),
             ],
           ),
         ),
