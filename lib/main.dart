@@ -1,7 +1,6 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'dart:io';
 import 'dart:async';
 import 'package:provider/provider.dart';
 import 'package:screenshot/screenshot.dart';
@@ -100,6 +99,7 @@ class _SnapshotNetworkDebugController {
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  final routes = _buildAppRoutes();
   EmbedConfigService().setAppUserId('revrag_monitoring_demo_user');
   final resolvedEmbedUrl = await _resolveDemoEmbedUrl();
   embedInitialize(
@@ -116,6 +116,12 @@ Future<void> main() async {
   );
 
   WidgetsBinding.instance.addPostFrameCallback((_) {
+    unawaited(
+      EmbedRouteManager().registerDeclaredRoutes(
+        routes.keys,
+        flowName: _demoFlowName,
+      ),
+    );
     embedEvent(
       EventKeys.USER_DATA,
       const UserEventPayload(
@@ -129,6 +135,24 @@ Future<void> main() async {
       flowName: _demoFlowName,
     );
   });
+}
+
+Map<String, WidgetBuilder> _buildAppRoutes() {
+  return <String, WidgetBuilder>{
+    WelcomeScreen.routeName: (_) => const WelcomeScreen(),
+    FormScreen.routeName: (_) => const FormScreen(),
+    BannerScreen.routeName: (_) => const BannerScreen(),
+    PaymentCheckoutScreen.routeName: (_) => const PaymentCheckoutScreen(),
+    FormSubmitSuccessScreen.routeName: (_) => const FormSubmitSuccessScreen(),
+  };
+}
+
+String _resolveInitialRoute(Map<String, WidgetBuilder> routes) {
+  if (routes.containsKey(_demoStartRoute)) {
+    return _demoStartRoute;
+  }
+
+  return routes.keys.isNotEmpty ? routes.keys.first : WelcomeScreen.routeName;
 }
 
 Future<String> _resolveDemoEmbedUrl() async {
@@ -347,6 +371,7 @@ class MonitoringDemoApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final routes = _buildAppRoutes();
     final app = Screenshot(
       controller:
           Provider.of<ScreenCaptureService>(context).screenshotController,
@@ -359,14 +384,8 @@ class MonitoringDemoApp extends StatelessWidget {
           colorScheme: ColorScheme.fromSeed(seedColor: Colors.deepPurple),
           useMaterial3: true,
         ),
-        initialRoute: _demoStartRoute,
-        routes: {
-          WelcomeScreen.routeName: (_) => const WelcomeScreen(),
-          FormScreen.routeName: (_) => const FormScreen(),
-          BannerScreen.routeName: (_) => const BannerScreen(),
-          PaymentCheckoutScreen.routeName: (_) => const PaymentCheckoutScreen(),
-          FormSubmitSuccessScreen.routeName: (_) => const FormSubmitSuccessScreen(),
-        },
+        initialRoute: _resolveInitialRoute(routes),
+        routes: routes,
       ),
     );
 
@@ -376,15 +395,6 @@ class MonitoringDemoApp extends StatelessWidget {
       showEmbedWidget: true,
       showOnAllRoutes: false,
       usePlatformRouteAllowlist: true,
-      enabledRoutes: {
-        _demoFlowName: [
-          WelcomeScreen.routeName,
-          FormScreen.routeName,
-          BannerScreen.routeName,
-          PaymentCheckoutScreen.routeName,
-        ],
-      },
-      disabledRoutes: const [FormSubmitSuccessScreen.routeName],
       child: app,
     );
   }
