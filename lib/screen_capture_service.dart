@@ -20,6 +20,7 @@ class ScreenCaptureService extends ChangeNotifier {
   final ScreenshotController screenshotController = ScreenshotController();
   final Map<String, Timer> _screenshotDebounceTimers = {};
   final Map<String, int> _captureGenerations = {};
+  static const int _maxScreenshotUploadBytes = 1024 * 1024;
 
   // Last capture metadata (shown in the debug overlay)
   String? lastScreen;
@@ -97,6 +98,81 @@ class ScreenCaptureService extends ChangeNotifier {
     }
   }
 
+  /// Builds a route widget offstage and captures semantic JSON without visible
+  /// navigation. This is used to prefetch route component structure from the
+  /// first screen itself.
+  Future<void> captureOffstageRoute(
+    BuildContext hostContext, {
+    required String screenName,
+    required WidgetBuilder routeBuilder,
+    String? flowName,
+    OverlayState? overlayState,
+  }) async {
+    final snapshotsEnabled = EmbedWidget.isWidgetTreeSnapshotEnabled;
+    if (!snapshotsEnabled) {
+      debugPrint('[CAPTURE] offstage $screenName skipped → snapshots disabled');
+      return;
+    }
+
+    final overlay =
+        overlayState ?? Overlay.maybeOf(hostContext, rootOverlay: true);
+    if (overlay == null) {
+      debugPrint('[CAPTURE] offstage $screenName skipped → no overlay');
+      return;
+    }
+
+    final key = GlobalKey();
+    final entry = OverlayEntry(
+      builder: (context) => Offstage(
+        offstage: true,
+        child: IgnorePointer(
+          child: KeyedSubtree(
+            key: key,
+            child: Builder(builder: routeBuilder),
+          ),
+        ),
+      ),
+    );
+
+    try {
+      overlay.insert(entry);
+      await WidgetsBinding.instance.endOfFrame;
+      await WidgetsBinding.instance.endOfFrame;
+      final builtContext = key.currentContext;
+      final root = builtContext is Element ? _descendToSemanticRoot(builtContext) : null;
+      if (root == null) {
+        debugPrint('[CAPTURE] offstage $screenName skipped → no semantic root');
+        return;
+      }
+
+      final now = DateTime.now();
+      final snapshot = buildSemanticScreenSnapshot(
+        root,
+        screenName: screenName,
+      );
+      final jsonPath = await _saveJson(screenName, snapshot, now);
+      lastScreen = screenName;
+      lastJsonPath = jsonPath;
+      lastCapturedAt = now;
+      captureCount += 1;
+      notifyListeners();
+
+      embedEvent(
+        EventKeys.WIDGET_TREE_SNAPSHOT,
+        WidgetTreeSnapshotEventPayload(
+          screen_name: screenName,
+          widget_tree: jsonEncode(snapshot),
+        ),
+        flowName: flowName ?? EmbedRouteManager().currentFlow,
+      );
+      debugPrint('[CAPTURE] offstage $screenName → json: $jsonPath');
+    } catch (e) {
+      debugPrint('[CAPTURE] offstage error for $screenName: $e');
+    } finally {
+      entry.remove();
+    }
+  }
+
   /// Find the active screen subtree beneath the `ScreenMonitor` element.
   /// This avoids capturing the whole navigator stack and stale overlay routes.
   Element? _findActiveScreenRoot(BuildContext context) {
@@ -165,6 +241,28 @@ class ScreenCaptureService extends ChangeNotifier {
     }
   }
 
+  Future<String?> _readScreenshotBase64(String? pngPath) async {
+    if (pngPath == null || pngPath.isEmpty) return null;
+    try {
+      final file = File(pngPath);
+      if (!await file.exists()) return null;
+
+      final length = await file.length();
+      if (length > _maxScreenshotUploadBytes) {
+        debugPrint(
+          '[CAPTURE] screenshot base64 skipped: file too large ($length bytes)',
+        );
+        return null;
+      }
+
+      final bytes = await file.readAsBytes();
+      return base64Encode(bytes);
+    } catch (e) {
+      debugPrint('[CAPTURE] screenshot base64 error: $e');
+      return null;
+    }
+  }
+
   void _scheduleScreenshot(
     String screenName,
     Map<String, dynamic> snapshot,
@@ -185,6 +283,10 @@ class ScreenCaptureService extends ChangeNotifier {
       if (_captureGenerations[screenName] != generation) {
         return;
       }
+      final screenshotBase64 = await _readScreenshotBase64(pngPath);
+      if (_captureGenerations[screenName] != generation) {
+        return;
+      }
 
       lastPngPath = pngPath;
       lastCapturedAt = captureTime;
@@ -197,6 +299,12 @@ class ScreenCaptureService extends ChangeNotifier {
           screen_name: screenName,
           widget_tree: jsonEncode(snapshot),
           screenshot_path: pngPath,
+          data: screenshotBase64 == null
+              ? null
+              : <String, dynamic>{
+                  'screenshot_base64': screenshotBase64,
+                  'screenshot_encoding': 'base64',
+                },
         ),
         flowName: flowName,
       );

@@ -5,10 +5,17 @@ import 'package:revrag_monitoring_demo/main.dart';
 import 'package:revrag_monitoring_demo/screen_capture_service.dart';
 
 void main() {
+  const routeConfig = MonitoringRouteConfig();
+
   testWidgets('shows welcome screen entry point', (WidgetTester tester) async {
     await tester.pumpWidget(
-      ChangeNotifierProvider(
-        create: (_) => ScreenCaptureService(),
+      MultiProvider(
+        providers: [
+          Provider<MonitoringRouteConfig>.value(value: routeConfig),
+          ChangeNotifierProvider(
+            create: (_) => ScreenCaptureService(),
+          ),
+        ],
         child: const MonitoringDemoApp(enableEmbedIntegration: false),
       ),
     );

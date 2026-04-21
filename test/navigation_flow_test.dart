@@ -8,11 +8,18 @@ import 'package:revrag_monitoring_demo/screen_capture_service.dart';
 /// Exercises every named route and primary actions — use as an automated
 /// checklist for local / macOS manual testing.
 void main() {
+  const routeConfig = MonitoringRouteConfig();
+
   testWidgets('navigates welcome → form → welcome → banner → welcome → checkout',
       (WidgetTester tester) async {
     await tester.pumpWidget(
-      ChangeNotifierProvider(
-        create: (_) => ScreenCaptureService(),
+      MultiProvider(
+        providers: [
+          Provider<MonitoringRouteConfig>.value(value: routeConfig),
+          ChangeNotifierProvider(
+            create: (_) => ScreenCaptureService(),
+          ),
+        ],
         child: const MonitoringDemoApp(enableEmbedIntegration: false),
       ),
     );
@@ -41,7 +48,7 @@ void main() {
     expect(find.text('RevRag Welcome'), findsOneWidget);
 
     // Checkout
-    await tester.tap(find.text('💳 Checkout & Payment'));
+    await tester.tap(find.textContaining('Checkout & Payment'));
     await tester.pumpAndSettle();
     expect(find.text('Review & Pay'), findsOneWidget);
     expect(find.text('PAY SECURELY NOW'), findsOneWidget);
