@@ -38,6 +38,11 @@ dependencies:
   screenshot: ^3.0.0
   path_provider: ^2.1.5
   path: ^1.9.1
+  # Docs: https://docs.revrag.ai/embed/web-view-integration/flutter
+  # Provides microphone permission delegation so the embedded web agent
+  # can use voice inside the WebView.
+  flutter_inappwebview: ^6.0.0
+  permission_handler: ^12.0.1
   embed_flutter:
     path: ../embed-flutter
 

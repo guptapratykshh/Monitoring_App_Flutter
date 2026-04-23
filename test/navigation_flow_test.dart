@@ -20,7 +20,10 @@ void main() {
             create: (_) => ScreenCaptureService(),
           ),
         ],
-        child: const MonitoringDemoApp(enableEmbedIntegration: false),
+        child: const MonitoringDemoApp(
+          enableEmbedIntegration: false,
+          embedBaseUrl: '',
+        ),
       ),
     );
     await tester.pumpAndSettle();

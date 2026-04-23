@@ -1,5 +1,6 @@
-# Uncomment this line to define a global platform for your project
-# platform :ios, '13.0'
+# Required for flutter_inappwebview + permission_handler microphone dialog.
+# Docs: https://docs.revrag.ai/embed/web-view-integration/flutter
+platform :ios, '13.0'
 
 # CocoaPods analytics sends network stats synchronously affecting flutter build latency.
 ENV['COCOAPODS_DISABLE_STATS'] = 'true'
@@ -39,5 +40,15 @@ end
 post_install do |installer|
   installer.pods_project.targets.each do |target|
     flutter_additional_ios_build_settings(target)
+
+    # Required for permission_handler to surface the microphone dialog on iOS.
+    # Without PERMISSION_MICROPHONE=1 the permission is reported as permanently
+    # denied even on first launch.
+    target.build_configurations.each do |config|
+      config.build_settings['GCC_PREPROCESSOR_DEFINITIONS'] ||= ['$(inherited)']
+      unless config.build_settings['GCC_PREPROCESSOR_DEFINITIONS'].include?('PERMISSION_MICROPHONE=1')
+        config.build_settings['GCC_PREPROCESSOR_DEFINITIONS'] << 'PERMISSION_MICROPHONE=1'
+      end
+    end
   end
 end

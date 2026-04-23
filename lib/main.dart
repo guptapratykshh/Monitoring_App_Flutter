@@ -2,10 +2,20 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'dart:async';
+import 'dart:collection';
+import 'dart:convert';
+import 'dart:io';
 import 'package:provider/provider.dart';
 import 'package:screenshot/screenshot.dart';
 import 'package:embed_flutter/embed_flutter.dart';
 import 'package:embed_flutter/src/services/embed_config_service.dart';
+// Docs: https://docs.revrag.ai/embed/web-view-integration/flutter
+// flutter_inappwebview is the package prescribed by the RevRag WebView guide
+// because it can delegate microphone permission requests from the website to
+// the native layer (via onPermissionRequest). webview_flutter does not expose
+// that callback and therefore cannot host the voice-enabled embed agent.
+import 'package:flutter_inappwebview/flutter_inappwebview.dart';
+import 'package:permission_handler/permission_handler.dart';
 
 import 'screen_capture_service.dart';
 
@@ -49,6 +59,33 @@ const String _demoStartRoute = String.fromEnvironment(
   'REVRAG_DEMO_START_ROUTE',
   defaultValue: '/welcome',
 );
+const String _demoWebviewRoutePathOverride = String.fromEnvironment(
+  'REVRAG_DEMO_WEBVIEW_ROUTE_PATH',
+  defaultValue: '',
+);
+const String _demoNativeHandoffTargetRoutePathOverride = String.fromEnvironment(
+  'REVRAG_DEMO_NATIVE_HANDOFF_TARGET_ROUTE_PATH',
+  defaultValue: '',
+);
+const bool _demoEnableServerBootstrap = bool.fromEnvironment(
+  'REVRAG_DEMO_SERVER_BOOTSTRAP',
+  defaultValue: true,
+);
+const int _demoServerBootstrapTimeoutMs = int.fromEnvironment(
+  'REVRAG_DEMO_SERVER_BOOTSTRAP_TIMEOUT_MS',
+  defaultValue: 6000,
+);
+
+/// URL loaded by [WebviewAgentBridgeScreen]. When empty the screen falls back
+/// to an in-memory HTML page that only exercises the context bridge. Supply a
+/// real RevRag-embed-agent URL here to exercise voice + bridge together.
+///
+/// Example:
+///   flutter run --dart-define=REVRAG_DEMO_WEBVIEW_URL=https://your-site.com
+const String _demoWebviewUrl = String.fromEnvironment(
+  'REVRAG_DEMO_WEBVIEW_URL',
+  defaultValue: '',
+);
 
 class DemoRoutes {
   static const String welcome = '/welcome';
@@ -61,6 +98,7 @@ class DemoRoutes {
   static const String timeline = '/timeline';
   static const String drawerShell = '/drawer-shell';
   static const String tabsShell = '/tabs-shell';
+  static const String webviewBridge = '/webview-bridge';
 }
 
 class MonitoringRouteConfig {
@@ -77,10 +115,13 @@ class MonitoringRouteConfig {
     'timeline': DemoRoutes.timeline,
     'drawer_shell': DemoRoutes.drawerShell,
     'tabs_shell': DemoRoutes.tabsShell,
+    'webview_bridge': DemoRoutes.webviewBridge,
   };
 
   String get embedFlowName => _demoFlowName;
   String get embedAppUserId => _demoAppUserId;
+
+  bool hasRouteId(String id) => _idToPath.containsKey(id);
 
   String pathForId(String id) {
     final path = _idToPath[id];
@@ -91,6 +132,78 @@ class MonitoringRouteConfig {
   }
 
   String captureLabelForId(String id) => _captureLabelForPath(pathForId(id));
+
+  String resolveWebviewRoutePath({
+    Iterable<String>? declaredRoutes,
+    String? currentRoute,
+  }) {
+    final declared = (declaredRoutes ?? _idToPath.values).toSet();
+    final normalizedOverride = _demoWebviewRoutePathOverride.trim();
+    if (normalizedOverride.isNotEmpty && declared.contains(normalizedOverride)) {
+      return normalizedOverride;
+    }
+    for (final path in declared) {
+      if (_isWebviewLikeRoute(path)) {
+        return path;
+      }
+    }
+    if (currentRoute != null &&
+        currentRoute.trim().isNotEmpty &&
+        declared.contains(currentRoute.trim())) {
+      return currentRoute.trim();
+    }
+    return resolveInitialRoutePath(declared);
+  }
+
+  String resolveNativeHandoffTargetRoutePath({
+    Iterable<String>? declaredRoutes,
+    String? currentRoute,
+  }) {
+    final declared = (declaredRoutes ?? _idToPath.values).toSet();
+    final normalizedOverride = _demoNativeHandoffTargetRoutePathOverride.trim();
+    if (normalizedOverride.isNotEmpty && declared.contains(normalizedOverride)) {
+      return normalizedOverride;
+    }
+
+    final sanitizedCurrent = currentRoute?.trim();
+    final candidates = declared.where((path) => !_isWebviewLikeRoute(path));
+    final ranked = candidates.toList()
+      ..sort((a, b) => _nativeRoutePriority(a).compareTo(_nativeRoutePriority(b)));
+
+    if (ranked.isNotEmpty) {
+      for (final candidate in ranked) {
+        if (sanitizedCurrent == null || sanitizedCurrent.isEmpty) {
+          return candidate;
+        }
+        if (candidate != sanitizedCurrent) {
+          return candidate;
+        }
+      }
+      return ranked.first;
+    }
+
+    if (sanitizedCurrent != null &&
+        sanitizedCurrent.isNotEmpty &&
+        declared.contains(sanitizedCurrent)) {
+      return sanitizedCurrent;
+    }
+
+    return resolveInitialRoutePath(declared);
+  }
+
+  static bool _isWebviewLikeRoute(String routePath) {
+    final value = routePath.trim().toLowerCase();
+    return value.contains('webview') || value.contains('browser');
+  }
+
+  static int _nativeRoutePriority(String routePath) {
+    final value = routePath.trim().toLowerCase();
+    if (value.contains('analytics')) return 0;
+    if (value.contains('dashboard')) return 1;
+    if (value.contains('home')) return 2;
+    if (value.contains('welcome')) return 3;
+    return 4;
+  }
 
   Map<String, String> get pathToCaptureLabel => {
         for (final path in _idToPath.values) path: _captureLabelForPath(path),
@@ -109,6 +222,14 @@ class MonitoringRouteConfig {
 
 const _runtimeRouteConfig = MonitoringRouteConfig();
 
+String _currentRouteOrFallback(BuildContext context, String fallback) {
+  final route = ModalRoute.of(context)?.settings.name;
+  if (route == null || route.trim().isEmpty) {
+    return fallback;
+  }
+  return route.trim();
+}
+
 String _captureLabelForPath(String path) {
   final cleaned = path
       .trim()
@@ -117,6 +238,315 @@ String _captureLabelForPath(String path) {
       .replaceAll(RegExp(r'_+'), '_')
       .replaceAll(RegExp(r'^_|_$'), '');
   return cleaned.isEmpty ? 'SCREEN' : '${cleaned.toUpperCase()}_SCREEN';
+}
+
+class AgentHandoffController extends ChangeNotifier {
+  Map<String, dynamic>? _latestFromNative;
+  Map<String, dynamic>? _latestFromWeb;
+  Map<String, dynamic>? _pendingForWeb;
+
+  Map<String, dynamic>? get latestFromNative => _latestFromNative;
+  Map<String, dynamic>? get latestFromWeb => _latestFromWeb;
+
+  void transferFromNative(Map<String, dynamic> payload) {
+    _latestFromNative = payload;
+    _pendingForWeb = payload;
+    notifyListeners();
+  }
+
+  void transferFromWeb(Map<String, dynamic> payload) {
+    _latestFromWeb = payload;
+    notifyListeners();
+  }
+
+  Map<String, dynamic>? consumePendingForWeb() {
+    final payload = _pendingForWeb;
+    _pendingForWeb = null;
+    return payload;
+  }
+}
+
+class ServerBootstrapSnapshot {
+  final DateTime fetchedAt;
+  final List<String> discoveredRoutes;
+  final List<Map<String, String>> discoveredEdges;
+  final List<String> manualRoutes;
+  final List<Map<String, String>> manualEdges;
+  final String source;
+
+  const ServerBootstrapSnapshot({
+    required this.fetchedAt,
+    required this.discoveredRoutes,
+    required this.discoveredEdges,
+    required this.manualRoutes,
+    required this.manualEdges,
+    required this.source,
+  });
+
+  int get discoveredRouteCount => discoveredRoutes.length;
+  int get manualRouteCount => manualRoutes.length;
+  int get discoveredEdgeCount => discoveredEdges.length;
+  int get manualEdgeCount => manualEdges.length;
+
+  Iterable<String> get prioritizedRoutes sync* {
+    for (final route in manualRoutes) {
+      yield route;
+    }
+    for (final route in discoveredRoutes) {
+      if (!manualRoutes.contains(route)) {
+        yield route;
+      }
+    }
+  }
+}
+
+class ServerBootstrapResult {
+  final bool enabled;
+  final ServerBootstrapSnapshot? snapshot;
+  final String? error;
+  final Duration elapsed;
+
+  const ServerBootstrapResult({
+    required this.enabled,
+    required this.snapshot,
+    required this.error,
+    required this.elapsed,
+  });
+
+  bool get isReady => snapshot != null;
+
+  String toDebugLabel() {
+    if (!enabled) {
+      return 'disabled';
+    }
+    if (snapshot != null) {
+      return 'ok routes(d=${snapshot!.discoveredRouteCount}, m=${snapshot!.manualRouteCount})';
+    }
+    return 'failed';
+  }
+}
+
+Future<ServerBootstrapResult> _loadServerBootstrapData({
+  required String embedUrl,
+  required MonitoringRouteConfig routeConfig,
+}) async {
+  final startedAt = DateTime.now();
+  if (!_demoEnableServerBootstrap) {
+    return ServerBootstrapResult(
+      enabled: false,
+      snapshot: null,
+      error: null,
+      elapsed: Duration.zero,
+    );
+  }
+
+  final baseUrl = embedUrl.trim();
+  if (baseUrl.isEmpty) {
+    return ServerBootstrapResult(
+      enabled: true,
+      snapshot: null,
+      error: 'embed_url_missing',
+      elapsed: DateTime.now().difference(startedAt),
+    );
+  }
+
+  final client = HttpClient();
+  client.connectionTimeout = Duration(milliseconds: _demoServerBootstrapTimeoutMs);
+  try {
+    final discovered = await _fetchRouteCatalogRows(
+      client: client,
+      baseUrl: baseUrl,
+      appUserId: routeConfig.embedAppUserId,
+      flowName: routeConfig.embedFlowName,
+      catalogKind: 'discovered',
+    );
+    final manual = await _fetchRouteCatalogRows(
+      client: client,
+      baseUrl: baseUrl,
+      appUserId: routeConfig.embedAppUserId,
+      flowName: routeConfig.embedFlowName,
+      catalogKind: 'manual',
+    );
+
+    final discoveredParsed = _parseCatalogRows(discovered);
+    final manualParsed = _parseCatalogRows(manual);
+    return ServerBootstrapResult(
+      enabled: true,
+      snapshot: ServerBootstrapSnapshot(
+        fetchedAt: DateTime.now(),
+        discoveredRoutes: discoveredParsed.$1,
+        discoveredEdges: discoveredParsed.$2,
+        manualRoutes: manualParsed.$1,
+        manualEdges: manualParsed.$2,
+        source: baseUrl,
+      ),
+      error: null,
+      elapsed: DateTime.now().difference(startedAt),
+    );
+  } catch (e) {
+    return ServerBootstrapResult(
+      enabled: true,
+      snapshot: null,
+      error: e.toString(),
+      elapsed: DateTime.now().difference(startedAt),
+    );
+  } finally {
+    client.close(force: true);
+  }
+}
+
+Future<List<dynamic>> _fetchRouteCatalogRows({
+  required HttpClient client,
+  required String baseUrl,
+  required String appUserId,
+  required String flowName,
+  required String catalogKind,
+}) async {
+  final base = Uri.parse(baseUrl);
+  final basePath = base.path.endsWith('/')
+      ? base.path.substring(0, base.path.length - 1)
+      : base.path;
+  final endpointPath = '$basePath/embedded-agent/route-catalog/$appUserId';
+  final uri = base.replace(
+    path: endpointPath,
+    queryParameters: {
+      'catalog_kind': catalogKind,
+      if (flowName.trim().isNotEmpty) 'flow': flowName.trim(),
+    },
+  );
+
+  final request = await client
+      .getUrl(uri)
+      .timeout(Duration(milliseconds: _demoServerBootstrapTimeoutMs));
+  request.headers.set('X-Revrag-Embedded-Key', _demoApiKey);
+  request.headers.set('Accept', 'application/json');
+  final response = await request.close();
+  final body = await response.transform(utf8.decoder).join();
+  if (response.statusCode < 200 || response.statusCode >= 300) {
+    throw StateError(
+      'bootstrap_request_failed(kind=$catalogKind status=${response.statusCode} body=$body)',
+    );
+  }
+  final decoded = jsonDecode(body);
+  if (decoded is List) {
+    return decoded;
+  }
+  return const <dynamic>[];
+}
+
+(List<String>, List<Map<String, String>>) _parseCatalogRows(List<dynamic> rows) {
+  if (rows.isEmpty) {
+    return (const <String>[], const <Map<String, String>>[]);
+  }
+  final row = rows.firstWhere(
+    (item) => item is Map<String, dynamic> || item is Map,
+    orElse: () => rows.first,
+  );
+  if (row is! Map) {
+    return (const <String>[], const <Map<String, String>>[]);
+  }
+  final rawCatalog = row['catalog'];
+  if (rawCatalog is! Map) {
+    return (const <String>[], const <Map<String, String>>[]);
+  }
+  final routes = <String>[];
+  final rawRoutes = rawCatalog['routes'];
+  if (rawRoutes is List) {
+    for (final item in rawRoutes) {
+      if (item is String && item.trim().isNotEmpty) {
+        routes.add(item.trim());
+      }
+    }
+  }
+  final edges = <Map<String, String>>[];
+  final rawEdges = rawCatalog['route_edges'];
+  if (rawEdges is List) {
+    for (final item in rawEdges) {
+      if (item is! Map) continue;
+      final source = item['source'];
+      final target = item['target'];
+      if (source is String &&
+          source.trim().isNotEmpty &&
+          target is String &&
+          target.trim().isNotEmpty) {
+        edges.add({'source': source.trim(), 'target': target.trim()});
+      }
+    }
+  }
+  return (routes, edges);
+}
+
+class _BootstrapLoadingScreen extends StatelessWidget {
+  const _BootstrapLoadingScreen({required this.startedAt});
+
+  final DateTime startedAt;
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const CircularProgressIndicator(),
+              const SizedBox(height: 16),
+              const Text(
+                'Loading app state from server...',
+                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                textAlign: TextAlign.center,
+              ),
+              const SizedBox(height: 8),
+              Text(
+                'Preparing initial routes and graph metadata.',
+                style: const TextStyle(fontSize: 12, color: Colors.black54),
+                textAlign: TextAlign.center,
+              ),
+              const SizedBox(height: 10),
+              Text(
+                'Started: ${startedAt.toIso8601String()}',
+                style: const TextStyle(fontSize: 11, color: Colors.black45),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+Map<String, dynamic> _buildAgentHandoffPayload({
+  required String direction,
+  required String source,
+  required String target,
+  required String triggerRoute,
+  Map<String, dynamic>? data,
+}) {
+  return <String, dynamic>{
+    'direction': direction,
+    'source': source,
+    'target': target,
+    'trigger_route': triggerRoute,
+    'timestamp': DateTime.now().toIso8601String(),
+    'data': data ?? <String, dynamic>{},
+  };
+}
+
+void _trackAgentHandoff({
+  required MonitoringRouteConfig routeConfig,
+  required Map<String, dynamic> payload,
+}) {
+  embedEvent(
+    EventKeys.CUSTOM_EVENT,
+    CustomEventPayload(
+      data: <String, dynamic>{
+        'event': 'agent_handoff',
+        ...payload,
+      },
+    ),
+    flowName: routeConfig.embedFlowName,
+  );
 }
 
 class _SnapshotNetworkDebugController {
@@ -180,7 +610,6 @@ class _SnapshotNetworkDebugController {
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   final routeConfig = _runtimeRouteConfig;
-  final routes = buildMonitoringAppRoutes(routeConfig);
   EmbedConfigService().setAppUserId(routeConfig.embedAppUserId);
   final resolvedEmbedUrl = await _resolveDemoEmbedUrl();
   embedInitialize(
@@ -194,12 +623,14 @@ Future<void> main() async {
       providers: [
         Provider<MonitoringRouteConfig>.value(value: routeConfig),
         ChangeNotifierProvider(create: (_) => ScreenCaptureService()),
+        ChangeNotifierProvider(create: (_) => AgentHandoffController()),
       ],
-      child: const MonitoringDemoApp(),
+      child: MonitoringDemoApp(embedBaseUrl: resolvedEmbedUrl),
     ),
   );
 
   WidgetsBinding.instance.addPostFrameCallback((_) {
+    final routes = buildMonitoringAppRoutes(routeConfig);
     final initialRoute = routeConfig.resolveInitialRoutePath(routes.keys);
     final initialCaptureLabel =
         routeConfig.pathToCaptureLabel[initialRoute] ?? initialRoute;
@@ -254,6 +685,7 @@ Map<String, WidgetBuilder> buildMonitoringAppRoutes(
     p('timeline'): (_) => const IncidentTimelineScreen(),
     p('drawer_shell'): (_) => const DrawerNavigationHubScreen(),
     p('tabs_shell'): (_) => const BottomTabsShellScreen(),
+    p('webview_bridge'): (_) => const WebviewAgentBridgeScreen(),
   };
 }
 
@@ -468,8 +900,13 @@ class _SnapshotNetworkDebugPanelState
 
 class MonitoringDemoApp extends StatefulWidget {
   final bool enableEmbedIntegration;
+  final String embedBaseUrl;
 
-  const MonitoringDemoApp({super.key, this.enableEmbedIntegration = true});
+  const MonitoringDemoApp({
+    super.key,
+    required this.embedBaseUrl,
+    this.enableEmbedIntegration = true,
+  });
 
   @override
   State<MonitoringDemoApp> createState() => _MonitoringDemoAppState();
@@ -481,11 +918,18 @@ class _MonitoringDemoAppState extends State<MonitoringDemoApp>
   final GlobalKey<NavigatorState> _navigatorKey = GlobalKey<NavigatorState>();
   Timer? _sessionEndResetTimer;
   static const Duration _sessionEndResetDelay = Duration(seconds: 25);
+  late final Future<ServerBootstrapResult> _bootstrapFuture;
+  final DateTime _bootstrapStartAt = DateTime.now();
+  ServerBootstrapResult? _bootstrapResult;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _bootstrapFuture = _loadServerBootstrapData(
+      embedUrl: widget.embedBaseUrl,
+      routeConfig: _runtimeRouteConfig,
+    );
   }
 
   @override
@@ -523,7 +967,9 @@ class _MonitoringDemoAppState extends State<MonitoringDemoApp>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    if (_prefetchScheduled || !_demoPrefetchOtherRouteComponents) {
+    if (_prefetchScheduled ||
+        !_demoPrefetchOtherRouteComponents ||
+        (_bootstrapResult?.enabled == true && _bootstrapResult?.isReady != true)) {
       return;
     }
     _prefetchScheduled = true;
@@ -546,7 +992,8 @@ class _MonitoringDemoAppState extends State<MonitoringDemoApp>
       return;
     }
 
-    final routeConfig = Provider.of<MonitoringRouteConfig>(context, listen: false);
+    final routeConfig =
+        Provider.of<MonitoringRouteConfig>(context, listen: false);
     final capture = Provider.of<ScreenCaptureService>(context, listen: false);
     final routes = buildMonitoringAppRoutes(routeConfig);
     final initial = routeConfig.resolveInitialRoutePath();
@@ -557,7 +1004,8 @@ class _MonitoringDemoAppState extends State<MonitoringDemoApp>
       if (path == initial) {
         continue;
       }
-      final label = routeConfig.pathToCaptureLabel[path] ?? _fallbackScreenLabel(path);
+      final label =
+          routeConfig.pathToCaptureLabel[path] ?? _fallbackScreenLabel(path);
       await capture.captureOffstageRoute(
         navContext,
         screenName: label,
@@ -583,7 +1031,8 @@ class _MonitoringDemoAppState extends State<MonitoringDemoApp>
   }
 
   void _publishSessionRouteCatalogReset({required String reason}) {
-    final routeConfig = Provider.of<MonitoringRouteConfig>(context, listen: false);
+    final routeConfig =
+        Provider.of<MonitoringRouteConfig>(context, listen: false);
     embedEvent(
       EventKeys.ANALYTICS_DATA,
       AnalyticsDataEventPayload(
@@ -611,34 +1060,114 @@ class _MonitoringDemoAppState extends State<MonitoringDemoApp>
 
   @override
   Widget build(BuildContext context) {
-    final routeConfig =
-        Provider.of<MonitoringRouteConfig>(context, listen: false);
-    final routes = buildMonitoringAppRoutes(routeConfig);
-    final app = Screenshot(
-      controller:
-          Provider.of<ScreenCaptureService>(context).screenshotController,
-      child: MaterialApp(
-        navigatorKey: _navigatorKey,
-        title: 'RevRag Monitoring Demo',
-        debugShowCheckedModeBanner: false,
-        navigatorObservers:
-            widget.enableEmbedIntegration ? [EmbedNavigatorObserver()] : const [],
-        theme: ThemeData(
-          colorScheme: ColorScheme.fromSeed(seedColor: Colors.deepPurple),
-          useMaterial3: true,
-        ),
-        initialRoute: routeConfig.resolveInitialRoutePath(),
-        routes: routes,
-      ),
-    );
+    return FutureBuilder<ServerBootstrapResult>(
+      future: _bootstrapFuture,
+      builder: (context, snapshot) {
+        final routeConfig =
+            Provider.of<MonitoringRouteConfig>(context, listen: false);
+        if (snapshot.connectionState != ConnectionState.done) {
+          return MaterialApp(
+            debugShowCheckedModeBanner: false,
+            home: _BootstrapLoadingScreen(
+              startedAt: _bootstrapStartAt,
+            ),
+          );
+        }
 
-    if (!widget.enableEmbedIntegration) return app;
+        _bootstrapResult ??= snapshot.data ??
+            ServerBootstrapResult(
+              enabled: _demoEnableServerBootstrap,
+              snapshot: null,
+              error: 'bootstrap_unknown_error',
+              elapsed: DateTime.now().difference(_bootstrapStartAt),
+            );
+        final bootstrapResult = _bootstrapResult!;
 
-    return EmbedWidget(
-      showEmbedWidget: true,
-      showOnAllRoutes: false,
-      usePlatformRouteAllowlist: true,
-      child: app,
+        final routes = buildMonitoringAppRoutes(routeConfig);
+        final fallbackInitial = routeConfig.resolveInitialRoutePath(routes.keys);
+        String? bootstrapInitial;
+        final serverRoutes = bootstrapResult.snapshot?.prioritizedRoutes;
+        if (serverRoutes != null) {
+          for (final route in serverRoutes) {
+            if (routes.keys.contains(route)) {
+              bootstrapInitial = route;
+              break;
+            }
+          }
+        }
+        final resolvedInitial = bootstrapInitial ?? fallbackInitial;
+
+        final app = Screenshot(
+          controller:
+              Provider.of<ScreenCaptureService>(context).screenshotController,
+          child: MaterialApp(
+            navigatorKey: _navigatorKey,
+            title: 'RevRag Monitoring Demo',
+            debugShowCheckedModeBanner: false,
+            navigatorObservers: widget.enableEmbedIntegration
+                ? [EmbedNavigatorObserver()]
+                : const [],
+            theme: ThemeData(
+              colorScheme: ColorScheme.fromSeed(seedColor: Colors.deepPurple),
+              useMaterial3: true,
+            ),
+            initialRoute: resolvedInitial,
+            routes: routes,
+            builder: (context, child) {
+              final banner =
+                  'bootstrap=${bootstrapResult.toDebugLabel()} elapsed=${bootstrapResult.elapsed.inMilliseconds}ms';
+              if (!kDebugMode || banner.isEmpty) {
+                return child ?? const SizedBox.shrink();
+              }
+              return Stack(
+                children: [
+                  child ?? const SizedBox.shrink(),
+                  Positioned(
+                    left: 8,
+                    right: 8,
+                    bottom: 8,
+                    child: IgnorePointer(
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          color: const Color.fromRGBO(15, 23, 42, 0.82),
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 6,
+                          ),
+                          child: Text(
+                            banner,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 11,
+                            ),
+                            textAlign: TextAlign.center,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              );
+            },
+          ),
+        );
+        final appWithBootstrap = Provider<ServerBootstrapResult>.value(
+          value: bootstrapResult,
+          child: app,
+        );
+
+        if (!widget.enableEmbedIntegration) return appWithBootstrap;
+
+        return EmbedWidget(
+          showEmbedWidget: true,
+          showOnAllRoutes: false,
+          usePlatformRouteAllowlist: true,
+          child: appWithBootstrap,
+        );
+      },
     );
   }
 }
@@ -665,13 +1194,16 @@ class WelcomeScreen extends StatelessWidget {
               constraints: const BoxConstraints(maxWidth: 540),
               child: Column(
                 children: [
-                  const Icon(Icons.security, size: 80, color: Colors.deepPurple),
+                  const Icon(Icons.security,
+                      size: 80, color: Colors.deepPurple),
                   const SizedBox(height: 20),
                   const Text(
                     'Monitoring Active (Silent Mode)',
                     style: TextStyle(fontStyle: FontStyle.italic),
                     textAlign: TextAlign.center,
                   ),
+                  const SizedBox(height: 14),
+                  const _BootstrapStatusCard(),
                   const SizedBox(height: 28),
                   ElevatedButton(
                     onPressed: () =>
@@ -720,10 +1252,41 @@ class WelcomeScreen extends StatelessWidget {
                   ),
                   const SizedBox(height: 10),
                   OutlinedButton.icon(
-                    onPressed: () =>
-                        Navigator.pushNamed(context, rc.pathForId('tabs_shell')),
+                    onPressed: () => Navigator.pushNamed(
+                        context, rc.pathForId('tabs_shell')),
                     icon: const Icon(Icons.dashboard_customize_outlined),
                     label: const Text('Open Bottom Tabs Demo'),
+                  ),
+                  const SizedBox(height: 10),
+                  FilledButton.icon(
+                    onPressed: () {
+                      final bridge = Provider.of<AgentHandoffController>(
+                        context,
+                        listen: false,
+                      );
+                      final sourceRoute = _currentRouteOrFallback(
+                        context,
+                        rc.resolveInitialRoutePath(),
+                      );
+                      final webviewTargetRoute = rc.resolveWebviewRoutePath(
+                        currentRoute: sourceRoute,
+                      );
+                      final payload = _buildAgentHandoffPayload(
+                        direction: 'native_to_webview',
+                        source: sourceRoute,
+                        target: webviewTargetRoute,
+                        triggerRoute: sourceRoute,
+                        data: <String, dynamic>{
+                          'reason': 'user_opened_webview_bridge',
+                          'requested_agent_mode': 'webview',
+                        },
+                      );
+                      bridge.transferFromNative(payload);
+                      _trackAgentHandoff(routeConfig: rc, payload: payload);
+                      Navigator.pushNamed(context, webviewTargetRoute);
+                    },
+                    icon: const Icon(Icons.open_in_browser),
+                    label: const Text('POC: Transfer Native → WebView Agent'),
                   ),
                   const SizedBox(height: 20),
                   const _DebugCaptureStatus(),
@@ -735,6 +1298,662 @@ class WelcomeScreen extends StatelessWidget {
           ),
         ),
       ),
+    );
+  }
+}
+
+class _BootstrapStatusCard extends StatefulWidget {
+  const _BootstrapStatusCard();
+
+  @override
+  State<_BootstrapStatusCard> createState() => _BootstrapStatusCardState();
+}
+
+class _BootstrapStatusCardState extends State<_BootstrapStatusCard> {
+  late ServerBootstrapResult _result;
+  MonitoringRouteConfig? _routeConfig;
+  Timer? _refreshTimer;
+  bool _isRefreshing = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _result = Provider.of<ServerBootstrapResult>(context, listen: false);
+      _routeConfig = Provider.of<MonitoringRouteConfig>(context, listen: false);
+      _refreshTimer?.cancel();
+      _refreshTimer = Timer.periodic(const Duration(seconds: 4), (_) {
+        unawaited(_refreshFromServer());
+      });
+      unawaited(_refreshFromServer());
+    });
+  }
+
+  @override
+  void dispose() {
+    _refreshTimer?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _refreshFromServer() async {
+    if (!mounted || _isRefreshing || _routeConfig == null) {
+      return;
+    }
+    _isRefreshing = true;
+    final source = _result.snapshot?.source ?? _demoEmbedUrl;
+    if (source.trim().isEmpty) {
+      _isRefreshing = false;
+      return;
+    }
+
+    final refreshed = await _loadServerBootstrapData(
+      embedUrl: source,
+      routeConfig: _routeConfig!,
+    );
+    if (!mounted) {
+      _isRefreshing = false;
+      return;
+    }
+    setState(() {
+      _result = refreshed;
+      _isRefreshing = false;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_routeConfig == null) {
+      _result = Provider.of<ServerBootstrapResult>(context, listen: false);
+      _routeConfig = Provider.of<MonitoringRouteConfig>(context, listen: false);
+    }
+    final snap = _result.snapshot;
+    final discoveredRoutes = snap?.discoveredRouteCount ?? 0;
+    final discoveredEdges = snap?.discoveredEdgeCount ?? 0;
+    final manualRoutes = snap?.manualRouteCount ?? 0;
+    final manualEdges = snap?.manualEdgeCount ?? 0;
+    final status = snap != null
+        ? 'Connected'
+        : (_result.enabled ? 'Fallback mode' : 'Disabled');
+    final source = snap?.source ?? 'n/a';
+    final updatedAt = snap?.fetchedAt.toIso8601String() ?? 'n/a';
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: const Color.fromRGBO(99, 102, 241, 0.08),
+        border: Border.all(color: const Color.fromRGBO(99, 102, 241, 0.35)),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Row(
+                children: [
+                  const Icon(Icons.cloud_done_outlined, size: 16),
+                  const SizedBox(width: 6),
+                  Text(
+                    'Server bootstrap: $status',
+                    style: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ],
+              ),
+              IconButton(
+                onPressed: _isRefreshing ? null : () => _refreshFromServer(),
+                icon: _isRefreshing
+                    ? const SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(strokeWidth: 1.6),
+                      )
+                    : const Icon(Icons.refresh, size: 16),
+                splashRadius: 14,
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text(
+            'Discovered routes: $discoveredRoutes | Discovered edges: $discoveredEdges',
+            style: const TextStyle(fontSize: 11),
+          ),
+          const SizedBox(height: 2),
+          Text(
+            'Manual routes: $manualRoutes | Manual edges: $manualEdges',
+            style: const TextStyle(fontSize: 11),
+          ),
+          if (_result.error != null && _result.error!.trim().isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Text(
+              'Error: ${_result.error}',
+              style: const TextStyle(
+                fontSize: 11,
+                color: Color.fromRGBO(185, 28, 28, 1),
+              ),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ],
+          const SizedBox(height: 6),
+          Text(
+            'Source: $source',
+            style: const TextStyle(fontSize: 10, color: Colors.black54),
+            overflow: TextOverflow.ellipsis,
+          ),
+          const SizedBox(height: 2),
+          Text(
+            'Updated: $updatedAt',
+            style: const TextStyle(fontSize: 10, color: Colors.black45),
+            overflow: TextOverflow.ellipsis,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// WebView screen implemented per the RevRag Flutter WebView guide:
+///   https://docs.revrag.ai/embed/web-view-integration/flutter
+///
+/// Two jobs:
+///   1. Host the RevRag-embed-agent website in a [InAppWebView] and delegate
+///      the microphone permission so voice works inside the page (matches the
+///      docs verbatim: flutter_inappwebview + permission_handler +
+///      onPermissionRequest).
+///   2. Run the bidirectional context bridge we layered on top of that: native
+///      → webview payloads get injected via `evaluateJavascript`; webview →
+///      native payloads arrive through the `NativeBridge` handler. A small JS
+///      shim exposes `window.NativeBridge.postMessage(...)` so pages written
+///      for other SDKs (webview_flutter style) keep working.
+class WebviewAgentBridgeScreen extends StatefulWidget {
+  const WebviewAgentBridgeScreen({super.key});
+
+  @override
+  State<WebviewAgentBridgeScreen> createState() =>
+      _WebviewAgentBridgeScreenState();
+}
+
+class _WebviewAgentBridgeScreenState extends State<WebviewAgentBridgeScreen> {
+  InAppWebViewController? _controller;
+  AgentHandoffController? _bridge;
+  MonitoringRouteConfig? _routeConfig;
+
+  bool _micRequested = false;
+  bool _micGranted = false;
+  bool _micPermanentlyDenied = false;
+  bool _webReady = false;
+  bool _isLoading = true;
+  String _status = 'WebView bridge initializing…';
+
+  static const String _initialDataBaseUrl = 'https://bridge.revrag.ai';
+
+  /// Shim so pages authored against the old `webview_flutter` example
+  /// (which uses `window.NativeBridge.postMessage`) still work under
+  /// `flutter_inappwebview`, which expects `callHandler('NativeBridge', ...)`.
+  static const String _nativeBridgeShim = '''
+    (function() {
+      if (window.NativeBridge && window.NativeBridge.__revragShim) return;
+      window.NativeBridge = {
+        __revragShim: true,
+        postMessage: function(msg) {
+          try {
+            var payload = typeof msg === 'string' ? JSON.parse(msg) : msg;
+            if (window.flutter_inappwebview && window.flutter_inappwebview.callHandler) {
+              window.flutter_inappwebview.callHandler('NativeBridge', payload);
+            } else {
+              console.warn('[RevRag] NativeBridge handler unavailable');
+            }
+          } catch (e) {
+            console.error('[RevRag] NativeBridge shim failed', e);
+          }
+        }
+      };
+    })();
+  ''';
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        unawaited(_ensureMicrophonePermission());
+      }
+    });
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _routeConfig ??= Provider.of<MonitoringRouteConfig>(context, listen: false);
+    final bridge = Provider.of<AgentHandoffController>(context, listen: false);
+    if (_bridge != bridge) {
+      _bridge?.removeListener(_onBridgeChanged);
+      _bridge = bridge;
+      _bridge?.addListener(_onBridgeChanged);
+    }
+  }
+
+  @override
+  void dispose() {
+    _bridge?.removeListener(_onBridgeChanged);
+    super.dispose();
+  }
+
+  // ── Microphone permission flow (per docs.revrag.ai/Flutter WebView guide) ──
+
+  Future<void> _ensureMicrophonePermission() async {
+    try {
+      var status = await Permission.microphone.status;
+      if (status.isDenied) {
+        status = await Permission.microphone.request();
+      }
+      if (!mounted) return;
+      setState(() {
+        _micRequested = true;
+        _micGranted = status.isGranted;
+        _micPermanentlyDenied = status.isPermanentlyDenied;
+        _status = _micGranted
+            ? 'Microphone granted. Loading web agent…'
+            : 'Microphone permission denied. Voice features disabled.';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _micRequested = true;
+        _micGranted = false;
+        _status = 'Microphone permission request failed: $e';
+      });
+    }
+  }
+
+  Future<PermissionResponse?> _handleWebviewPermissionRequest(
+    InAppWebViewController controller,
+    PermissionRequest request,
+  ) async {
+    if (!request.resources.contains(PermissionResourceType.MICROPHONE)) {
+      return PermissionResponse(
+        resources: request.resources,
+        action: PermissionResponseAction.DENY,
+      );
+    }
+
+    var status = await Permission.microphone.status;
+    if (status.isDenied) {
+      status = await Permission.microphone.request();
+    }
+    if (status.isGranted) {
+      if (mounted && !_micGranted) {
+        setState(() {
+          _micGranted = true;
+          _micPermanentlyDenied = false;
+        });
+      }
+      return PermissionResponse(
+        resources: request.resources,
+        action: PermissionResponseAction.GRANT,
+      );
+    }
+
+    if (mounted) {
+      setState(() {
+        _micGranted = false;
+        _micPermanentlyDenied = status.isPermanentlyDenied;
+        _status =
+            'WebView requested microphone but permission is ${status.toString().split('.').last}.';
+      });
+    }
+    return PermissionResponse(
+      resources: request.resources,
+      action: PermissionResponseAction.DENY,
+    );
+  }
+
+  // ── Context bridge helpers ────────────────────────────────────────────────
+
+  void _onBridgeChanged() {
+    unawaited(_pushPendingNativeTransferToWeb());
+    if (!mounted) return;
+    setState(() {});
+  }
+
+  Future<void> _pushPendingNativeTransferToWeb() async {
+    final controller = _controller;
+    if (!_webReady || _bridge == null || controller == null) {
+      return;
+    }
+    final payload = _bridge!.consumePendingForWeb();
+    if (payload == null) {
+      return;
+    }
+    final encoded = jsonEncode(payload);
+    try {
+      await controller.evaluateJavascript(source: '''
+        (function() {
+          try {
+            var detail = $encoded;
+            if (typeof window.onNativeTransfer === 'function') {
+              window.onNativeTransfer(detail);
+            }
+            window.dispatchEvent(new CustomEvent('revrag:bridge', { detail: detail }));
+          } catch (e) {
+            console.error('[RevRag] onNativeTransfer failed', e);
+          }
+        })();
+      ''');
+      if (mounted) {
+        setState(() {
+          _status = 'Native → WebView transfer delivered.';
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _status = 'Failed to inject native transfer: $e';
+        });
+      }
+    }
+  }
+
+  void _handleWebMessage(dynamic args) {
+    try {
+      final raw = args is List && args.isNotEmpty ? args.first : args;
+      Map<String, dynamic> decoded;
+      if (raw is Map) {
+        decoded = Map<String, dynamic>.from(raw);
+      } else if (raw is String && raw.isNotEmpty) {
+        final parsed = jsonDecode(raw);
+        if (parsed is! Map) return;
+        decoded = Map<String, dynamic>.from(parsed);
+      } else {
+        return;
+      }
+
+      final action = decoded['action']?.toString();
+      if (action != 'transferToNativeAgent') {
+        return;
+      }
+      final payload = Map<String, dynamic>.from(
+        (decoded['payload'] as Map?) ?? <String, dynamic>{},
+      );
+
+      final rc = _routeConfig ??
+          Provider.of<MonitoringRouteConfig>(context, listen: false);
+      final bridge = _bridge ??
+          Provider.of<AgentHandoffController>(context, listen: false);
+
+      final handoffPayload = _buildAgentHandoffPayload(
+        direction: 'webview_to_native',
+        source: rc.resolveWebviewRoutePath(
+          currentRoute: _currentRouteOrFallback(
+            context,
+            rc.resolveInitialRoutePath(),
+          ),
+        ),
+        target: rc.resolveNativeHandoffTargetRoutePath(
+          currentRoute: _currentRouteOrFallback(
+            context,
+            rc.resolveInitialRoutePath(),
+          ),
+        ),
+        triggerRoute: _currentRouteOrFallback(
+          context,
+          rc.resolveWebviewRoutePath(),
+        ),
+        data: payload,
+      );
+      bridge.transferFromWeb(handoffPayload);
+      _trackAgentHandoff(routeConfig: rc, payload: handoffPayload);
+
+      if (mounted) {
+        setState(() {
+          _status = 'WebView → Native transfer received.';
+        });
+      }
+
+      Navigator.pushNamed(
+        context,
+        rc.resolveNativeHandoffTargetRoutePath(
+          currentRoute: _currentRouteOrFallback(
+            context,
+            rc.resolveInitialRoutePath(),
+          ),
+        ),
+      );
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _status = 'Invalid WebView bridge payload: $e';
+        });
+      }
+    }
+  }
+
+  // ── In-memory demo page (used when no REVRAG_DEMO_WEBVIEW_URL is set) ─────
+
+  String _buildBridgeHtml() {
+    return '''
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <style>
+      body { font-family: -apple-system, system-ui, sans-serif; margin: 16px; }
+      button { margin: 6px 0; padding: 10px 14px; border-radius: 8px; border: 0; background: #4f46e5; color: #fff; }
+      .card { border: 1px solid #e5e7eb; border-radius: 10px; padding: 12px; margin-top: 12px; }
+      code { white-space: pre-wrap; word-break: break-word; }
+    </style>
+  </head>
+  <body>
+    <h3>WebView ↔ Native Agent Bridge (POC)</h3>
+    <p>Set <code>REVRAG_DEMO_WEBVIEW_URL</code> at run time to load a real
+       RevRag embed-agent page instead of this stub.</p>
+    <button onclick="transferToNative()">Transfer WebView → Native Agent</button>
+    <button onclick="requestMicrophone()">Test microphone access</button>
+    <div class="card">
+      <strong>Last native payload delivered to WebView:</strong>
+      <code id="nativePayload">none</code>
+    </div>
+    <script>
+      function transferToNative() {
+        var message = {
+          action: 'transferToNativeAgent',
+          payload: {
+            requested_agent_mode: 'native',
+            reason: 'webview_user_request',
+            context_hint: 'continue from webview'
+          }
+        };
+        window.NativeBridge.postMessage(JSON.stringify(message));
+      }
+      function requestMicrophone() {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          document.getElementById('nativePayload').textContent =
+              'getUserMedia unavailable in this WebView.';
+          return;
+        }
+        navigator.mediaDevices.getUserMedia({ audio: true })
+          .then(function() {
+            document.getElementById('nativePayload').textContent =
+                'Microphone granted to WebView page.';
+          })
+          .catch(function(err) {
+            document.getElementById('nativePayload').textContent =
+                'Microphone denied: ' + err;
+          });
+      }
+      window.onNativeTransfer = function(payload) {
+        var el = document.getElementById('nativePayload');
+        el.textContent = JSON.stringify(payload, null, 2);
+      };
+      window.addEventListener('revrag:bridge', function(event) {
+        var el = document.getElementById('nativePayload');
+        el.textContent = JSON.stringify(event.detail, null, 2);
+      });
+    </script>
+  </body>
+</html>
+''';
+  }
+
+  // ── Build ─────────────────────────────────────────────────────────────────
+
+  @override
+  Widget build(BuildContext context) {
+    final rc = Provider.of<MonitoringRouteConfig>(context, listen: false);
+    final bridge = Provider.of<AgentHandoffController>(context);
+
+    return ScreenMonitor(
+      screenName: rc.captureLabelForId('webview_bridge'),
+      child: Scaffold(
+        appBar: AppBar(title: const Text('WebView Agent Bridge')),
+        body: Column(
+          children: [
+            _buildStatusBanner(),
+            Expanded(child: _buildBody()),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(12),
+              color: const Color(0xFFF1F5F9),
+              child: Text(
+                'Latest Web→Native payload: ${bridge.latestFromWeb ?? {}}',
+                style: const TextStyle(fontSize: 12),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildStatusBanner() {
+    final color = !_micGranted
+        ? const Color(0xFFFFF7ED)
+        : (_isLoading ? const Color(0xFFF8FAFC) : const Color(0xFFECFDF5));
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(12),
+      color: color,
+      child: Row(
+        children: [
+          Icon(
+            _micGranted ? Icons.mic : Icons.mic_off,
+            size: 16,
+            color: _micGranted ? Colors.green.shade700 : Colors.orange.shade700,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              _status,
+              style: const TextStyle(fontSize: 12, color: Colors.black87),
+            ),
+          ),
+          if (_micPermanentlyDenied)
+            TextButton(
+              onPressed: () => openAppSettings(),
+              child: const Text('Open settings'),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildBody() {
+    if (!_micRequested) {
+      return const Center(child: CircularProgressIndicator());
+    }
+
+    final settings = InAppWebViewSettings(
+      javaScriptEnabled: true,
+      mediaPlaybackRequiresUserGesture: false,
+      allowsInlineMediaPlayback: true,
+      allowsAirPlayForMediaPlayback: true,
+      allowsPictureInPictureMediaPlayback: true,
+      useHybridComposition: true,
+      mixedContentMode: MixedContentMode.MIXED_CONTENT_ALWAYS_ALLOW,
+      allowFileAccess: true,
+      allowContentAccess: true,
+      transparentBackground: true,
+    );
+
+    final webview = InAppWebView(
+      initialUrlRequest: _demoWebviewUrl.isNotEmpty
+          ? URLRequest(url: WebUri(_demoWebviewUrl))
+          : null,
+      initialData: _demoWebviewUrl.isEmpty
+          ? InAppWebViewInitialData(
+              data: _buildBridgeHtml(),
+              mimeType: 'text/html',
+              encoding: 'utf-8',
+              baseUrl: WebUri(_initialDataBaseUrl),
+            )
+          : null,
+      initialUserScripts: UnmodifiableListView<UserScript>([
+        UserScript(
+          source: _nativeBridgeShim,
+          injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
+        ),
+      ]),
+      initialSettings: settings,
+      onWebViewCreated: (controller) {
+        _controller = controller;
+        controller.addJavaScriptHandler(
+          handlerName: 'NativeBridge',
+          callback: (args) {
+            _handleWebMessage(args);
+            return {'ok': true};
+          },
+        );
+      },
+      onPermissionRequest: (controller, request) =>
+          _handleWebviewPermissionRequest(controller, request),
+      onLoadStart: (controller, url) {
+        if (mounted) {
+          setState(() {
+            _isLoading = true;
+          });
+        }
+      },
+      onLoadStop: (controller, url) async {
+        if (mounted) {
+          setState(() {
+            _isLoading = false;
+            _webReady = true;
+            _status = 'WebView loaded: ${url ?? 'local bridge page'}';
+          });
+        }
+        await _pushPendingNativeTransferToWeb();
+      },
+      onReceivedError: (controller, request, error) {
+        if (mounted) {
+          setState(() {
+            _isLoading = false;
+            _status = 'WebView error: ${error.description}';
+          });
+        }
+      },
+      onConsoleMessage: (controller, msg) {
+        debugPrint('[WebView:${msg.messageLevel}] ${msg.message}');
+      },
+    );
+
+    return Stack(
+      children: [
+        webview,
+        if (_isLoading)
+          const Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            child: LinearProgressIndicator(minHeight: 2),
+          ),
+      ],
     );
   }
 }
@@ -793,8 +2012,7 @@ class _FormScreenState extends State<FormScreen> {
         if (!mounted) return;
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (!mounted) return;
-          final rc =
-              Provider.of<MonitoringRouteConfig>(context, listen: false);
+          final rc = Provider.of<MonitoringRouteConfig>(context, listen: false);
           Provider.of<ScreenCaptureService>(context, listen: false)
               .captureOnLanding(context, rc.captureLabelForId('form'));
         });
@@ -903,8 +2121,7 @@ class FormSubmitSuccessScreen extends StatelessWidget {
                 ),
                 const SizedBox(height: 24),
                 FilledButton.tonal(
-                  onPressed: () =>
-                      Navigator.pushNamedAndRemoveUntil(
+                  onPressed: () => Navigator.pushNamedAndRemoveUntil(
                     context,
                     rc.pathForId('welcome'),
                     (route) => false,
@@ -1036,8 +2253,7 @@ class _PaymentCheckoutScreenState extends State<PaymentCheckoutScreen> {
         if (!mounted) return;
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (!mounted) return;
-          final rc =
-              Provider.of<MonitoringRouteConfig>(context, listen: false);
+          final rc = Provider.of<MonitoringRouteConfig>(context, listen: false);
           Provider.of<ScreenCaptureService>(context, listen: false)
               .captureOnLanding(context, rc.captureLabelForId('checkout'));
         });
@@ -1238,6 +2454,7 @@ class _AnalyticsDashboardScreenState extends State<AnalyticsDashboardScreen> {
   @override
   Widget build(BuildContext context) {
     final rc = Provider.of<MonitoringRouteConfig>(context, listen: false);
+    final handoff = Provider.of<AgentHandoffController>(context);
     return ScreenMonitor(
       screenName: rc.captureLabelForId('analytics'),
       child: DefaultTabController(
@@ -1255,9 +2472,25 @@ class _AnalyticsDashboardScreenState extends State<AnalyticsDashboardScreen> {
           ),
           body: Column(
             children: [
+              if (handoff.latestFromWeb != null)
+                Container(
+                  width: double.infinity,
+                  margin: const EdgeInsets.fromLTRB(12, 12, 12, 0),
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFEFF6FF),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: const Color(0xFFBFDBFE)),
+                  ),
+                  child: Text(
+                    'WebView → Native transfer context: ${handoff.latestFromWeb}',
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                ),
               SwitchListTile(
                 title: const Text('Show only critical anomalies'),
-                subtitle: const Text('Filters the cards to high-priority items'),
+                subtitle:
+                    const Text('Filters the cards to high-priority items'),
                 value: _showOnlyCritical,
                 onChanged: (value) {
                   setState(() => _showOnlyCritical = value);
@@ -1317,6 +2550,38 @@ class _AnalyticsDashboardScreenState extends State<AnalyticsDashboardScreen> {
                     child: const Text('View Timeline'),
                   ),
                 ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: OutlinedButton(
+                    onPressed: () {
+                      final bridge = Provider.of<AgentHandoffController>(
+                        context,
+                        listen: false,
+                      );
+                      final sourceRoute = _currentRouteOrFallback(
+                        context,
+                        rc.resolveNativeHandoffTargetRoutePath(),
+                      );
+                      final webviewTargetRoute = rc.resolveWebviewRoutePath(
+                        currentRoute: sourceRoute,
+                      );
+                      final payload = _buildAgentHandoffPayload(
+                        direction: 'native_to_webview',
+                        source: sourceRoute,
+                        target: webviewTargetRoute,
+                        triggerRoute: sourceRoute,
+                        data: <String, dynamic>{
+                          'reason': 'analytics_follow_up',
+                          'requested_agent_mode': 'webview',
+                        },
+                      );
+                      bridge.transferFromNative(payload);
+                      _trackAgentHandoff(routeConfig: rc, payload: payload);
+                      Navigator.pushNamed(context, webviewTargetRoute);
+                    },
+                    child: const Text('Transfer Native → WebView'),
+                  ),
+                ),
               ],
             ),
           ),
@@ -1341,7 +2606,8 @@ class _AnalyticsCardsTab extends StatelessWidget {
           tileColor: critical
               ? const Color.fromRGBO(255, 0, 0, 0.08)
               : const Color.fromRGBO(0, 0, 0, 0.03),
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+          shape:
+              RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
           title: Text(title),
           subtitle: Text(critical ? 'critical anomaly' : 'stable'),
           trailing: Text(
@@ -1421,7 +2687,8 @@ class _SettingsAutomationScreenState extends State<SettingsAutomationScreen> {
               min: 0.4,
               max: 0.95,
               divisions: 11,
-              onChanged: (value) => setState(() => _confidenceThreshold = value),
+              onChanged: (value) =>
+                  setState(() => _confidenceThreshold = value),
             ),
             const SizedBox(height: 18),
             ExpansionTile(

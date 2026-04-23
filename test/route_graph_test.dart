@@ -17,6 +17,7 @@ void main() {
       DemoRoutes.timeline,
       DemoRoutes.drawerShell,
       DemoRoutes.tabsShell,
+      DemoRoutes.webviewBridge,
     });
   });
 
